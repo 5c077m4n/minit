@@ -2,9 +2,11 @@ use anyhow::{Context, Result};
 
 mod api;
 mod build;
+mod serve;
 mod shell;
 
 /// XDG paths (all user-local, never root, never a daemon).
+#[derive(Clone)]
 pub struct Paths {
 	pub cache: std::path::PathBuf,  // sources, builds, downloaded pkgs
 	pub store: std::path::PathBuf,  // installed files (binaries)
@@ -64,8 +66,62 @@ fn main() -> Result<()> {
 			Ok(())
 		}
 		Some("run") => remote_run(&args, &paths),
+		Some("serve") => {
+			let mut port = serve::DEFAULT_PORT;
+			let mut peers: Vec<String> = vec![];
+			let mut foreground = false;
+			let mut stop = false;
+			let mut i = 1;
+			while i < args.len() {
+				match args[i].as_str() {
+					"--port" => {
+						port = args[i + 1].parse()?;
+						i += 2;
+					}
+					"--peers" => {
+						peers = args[i + 1].split(',').map(String::from).collect();
+						i += 2;
+					}
+					"--foreground" => {
+						foreground = true;
+						i += 1;
+					}
+					"--stop" => {
+						stop = true;
+						i += 1;
+					}
+					other => anyhow::bail!("unexpected arg `{other}`"),
+				}
+			}
+			serve::serve(&paths, port, peers, foreground, stop)
+		}
+		Some("pull") => {
+			let mut from = None;
+			let mut positional: Vec<String> = vec![];
+			let mut i = 1;
+			while i < args.len() {
+				match args[i].as_str() {
+					"--from" => {
+						from = Some(args[i + 1].clone());
+						i += 2;
+					}
+					other => {
+						positional.push(other.into());
+						i += 1;
+					}
+				}
+			}
+			let name = positional.first().context("pull which package?")?.clone();
+			serve::pull(
+				&paths,
+				from.context("--from peer (host:port) is required")?
+					.as_str(),
+				&name,
+				positional.get(2).map(|s| s.as_str()),
+			)
+		}
 		Some("help") | None => {
-			println!("minit — agentless, daemonless, rootless package builder\n\nUSAGE:\n  minit build [config.lua]  build every package the config requests\n  minit list                list linked binaries\n  minit run --host user@host [--config f.lua]  build on a remote host over SSH\n");
+			println!("minit — agentless, daemonless, rootless package builder\n\nUSAGE:\n  minit build [config.lua]  build every package the config requests\n  minit list                list linked binaries\n  minit run --host user@host [--config f.lua]  build on a remote host over SSH\n  minit serve [--port N] [--peers a:4414,b:4414]  share built packages (daemon)\n  minit serve --stop        stop the daemon\n  minit pull NAME [VERSION] --from host:port  fetch a built package from a peer\n");
 			Ok(())
 		}
 		Some(other) => {
