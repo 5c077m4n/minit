@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 
 mod api;
 mod build;
+mod sandbox;
 mod serve;
 mod shell;
 

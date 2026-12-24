@@ -4,7 +4,6 @@ use mlua::{Lua, Table, Value};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::path::Path;
-use std::process::Command;
 use std::rc::Rc;
 
 /// A package the config asked for.
@@ -120,33 +119,35 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 	)?;
 	minit.set("fs", fs)?;
 
-	// ---- shell -------------------------------------------------------------
+	// ---- shell (sandboxed per OS: Landlock on Linux, Seatbelt on macOS) ----
 	let shell = lua.create_table()?;
-	shell.set(
-		"run",
-		lua.create_function(|_lua, cmd: String| -> mlua::Result<(i32, String, String)> {
-			let out = Command::new("sh")
-				.arg("-c")
-				.arg(&cmd)
-				.output()
-				.map_err(mlua::Error::external)?;
-			let res = (
-				out.status.code().unwrap_or(1),
-				String::from_utf8_lossy(&out.stdout).into_owned(),
-				String::from_utf8_lossy(&out.stderr).into_owned(),
-			);
-			if !res.1.trim().is_empty() {
-				println!("{}", res.1);
-			}
-			if res.0 != 0 {
-				let (code, _, ref errout) = res;
-				return Err(mlua::Error::external(anyhow::anyhow!(
-					"command failed ({code}): {cmd}\n--- stderr ---\n{errout}"
-				)));
-			}
-			Ok(res)
-		})?,
-	)?;
+	{
+		let shell_paths = paths.clone();
+		shell.set(
+			"run",
+			lua.create_function(
+				move |_, cmd: String| -> mlua::Result<(i32, String, String)> {
+					let out = crate::sandbox::run_sandboxed(&cmd, &shell_paths)
+						.map_err(mlua::Error::external)?;
+					let res = (
+						out.status.code().unwrap_or(1),
+						String::from_utf8_lossy(&out.stdout).into_owned(),
+						String::from_utf8_lossy(&out.stderr).into_owned(),
+					);
+					if !res.1.trim().is_empty() {
+						println!("{}", res.1);
+					}
+					if res.0 != 0 {
+						let (code, _, ref errout) = res;
+						return Err(mlua::Error::external(anyhow::anyhow!(
+							"command failed ({code}): {cmd}\n--- stderr ---\n{errout}"
+						)));
+					}
+					Ok(res)
+				},
+			)?,
+		)?;
+	}
 	shell.set(
 		"needs",
 		lua.create_function(|_, script: String| -> mlua::Result<Vec<String>> {
