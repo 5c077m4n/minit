@@ -1,16 +1,19 @@
 //! Sandboxed execution of build shell commands (option 1).
 //!
-//! Linux: Landlock LSM applied to a throwaway thread — read/execute on the
-//! whole filesystem, write only on the cache/store/tmp dirs, no network.
-//! The main thread is never restricted; each `sh -c` runs in its own thread
-//! that ends when the command does.
+//! Linux, in order of preference:
+//!   1. Landlock LSM applied to a throwaway thread — read/execute on the
+//!      whole filesystem, write only on the cache/store/tmp dirs, no network.
+//!      The main thread is never restricted; each `sh -c` runs in its own
+//!      thread that ends when the command does.
+//!   2. If the kernel has no Landlock: run the command inside an ephemeral
+//!      OCI container (testcontainers) with the build dirs bind-mounted at
+//!      their real host paths and networking disabled. The image is chosen
+//!      with `MINIT_BUILD_IMAGE` (default `alpine:latest` — pick one with
+//!      the toolchain your builds need).
+//!   3. If neither is available: unsandboxed with a loud warning.
 //!
 //! macOS: Seatbelt profile via `sandbox-exec -p`, same shape.
-//!
-//! If the platform cannot enforce a sandbox (old Linux kernel, sandbox-exec
-//! missing), we fall back to an unsandboxed run with a loud warning — builds
-//! keep working, but the user is told the guarantee was not applied.
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::process::{Command, Output};
 
 use crate::Paths;
@@ -36,7 +39,7 @@ pub fn run_sandboxed(cmd: &str, paths: &Paths) -> Result<Output> {
 	}
 	#[cfg(not(target_os = "macos"))]
 	{
-		run_landlock(cmd, paths, &dirs)
+		run_linux_sandbox(cmd, paths, &dirs)
 	}
 }
 
@@ -77,11 +80,11 @@ fn run_seatbelt(cmd: &str, paths: &Paths, dirs: &[std::path::PathBuf]) -> Result
 
 // ----------------------------------------------------------------- Linux ---
 
-/// Applies the ruleset to the *current* thread, then runs `sh -c` there.
-/// Landlock is thread-local: children forked from this thread inherit it,
-/// and the thread ends with the command, so nothing else is affected.
+/// Applies the Landlock ruleset to the *current* thread, then runs `sh -c`
+/// there. Landlock is thread-local: children forked from this thread inherit
+/// it, and the thread ends with the command, so nothing else is affected.
 #[cfg(not(target_os = "macos"))]
-fn run_landlock(cmd: &str, paths: &Paths, dirs: &[std::path::PathBuf]) -> Result<Output> {
+fn run_linux_sandbox(cmd: &str, paths: &Paths, dirs: &[std::path::PathBuf]) -> Result<Output> {
 	use landlock::{Access, AccessFs, AccessNet, Ruleset, RulesetAttr, RulesetCreatedAttr};
 
 	// Request the newest access sets; with the default best-effort compat
@@ -96,11 +99,8 @@ fn run_landlock(cmd: &str, paths: &Paths, dirs: &[std::path::PathBuf]) -> Result
 	{
 		Ok(c) => c,
 		Err(_) => {
-			eprintln!("minit: WARNING: Landlock unavailable — running build UNSANDBOXED");
-			let mut c = Command::new("sh");
-			c.arg("-c").arg(cmd);
-			configure(&mut c, paths);
-			return c.output().map_err(Into::into);
+			eprintln!("minit: Landlock unavailable — falling back to a build container");
+			return run_in_container(cmd, paths, dirs);
 		}
 	};
 
@@ -119,4 +119,78 @@ fn run_landlock(cmd: &str, paths: &Paths, dirs: &[std::path::PathBuf]) -> Result
 	c.arg("-c").arg(cmd);
 	configure(&mut c, paths);
 	c.output().map_err(Into::into)
+}
+
+/// Container fallback: run `sh -c` inside an ephemeral OCI container with the
+/// build dirs bind-mounted at their real host paths (so the build_dir/prefix
+/// paths the Lua callback received stay valid) and networking disabled.
+fn run_in_container(cmd: &str, paths: &Paths, dirs: &[std::path::PathBuf]) -> Result<Output> {
+	use testcontainers::{
+		core::{ExecCommand, ImageExt, Mount, WaitFor},
+		GenericImage,
+	};
+
+	let image_spec = std::env::var("MINIT_BUILD_IMAGE").unwrap_or_else(|_| "alpine:latest".into());
+	let (repo, tag) = match image_spec.rsplit_once(':') {
+		Some((r, t)) if !t.is_empty() => (r.to_string(), t.to_string()),
+		_ => (image_spec.clone(), "latest".to_string()),
+	};
+
+	// Keep a container alive so the command can be `exec`ed inside it.
+	let base = GenericImage::new(repo, tag)
+		.with_entrypoint("sleep")
+		.with_wait_for(WaitFor::Duration {
+			length: std::time::Duration::ZERO,
+		});
+	let mut request = base
+		.with_cmd(vec!["infinity"])
+		.with_network("none") // no network inside the build sandbox
+		.with_env_var("TMPDIR", paths.cache.join("tmp").display().to_string());
+	for d in dirs {
+		request = request.with_mount(Mount::bind_mount(
+			d.display().to_string(),
+			d.display().to_string(),
+		));
+	}
+
+	let client = testcontainers::runners::SyncRunner::start(request)?;
+	// `request.start()` returns the container; exec into it.
+	let container = client;
+	let mut exec = container
+		.exec(
+			ExecCommand::new(vec!["sh", "-c", cmd])
+				.with_env_vars([("TMPDIR", paths.cache.join("tmp").display().to_string())]),
+		)
+		.context("executing command in build container")?;
+
+	let mut stdout = Vec::new();
+	let mut stderr = Vec::new();
+	{
+		use std::io::Read;
+		exec.stdout()
+			.read_to_end(&mut stdout)
+			.context("reading container stdout")?;
+		exec.stderr()
+			.read_to_end(&mut stderr)
+			.context("reading container stderr")?;
+	}
+	let code = loop {
+		match exec.exit_code() {
+			Ok(Some(code)) => break code as i32,
+			Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
+			Err(e) => bail!("container exec failed: {e}"),
+		}
+	};
+
+	Ok(Output {
+		status: exit_status_from_code(code),
+		stdout,
+		stderr,
+	})
+}
+
+#[cfg(not(target_os = "macos"))]
+fn exit_status_from_code(code: i32) -> std::process::ExitStatus {
+	use std::os::unix::process::ExitStatusExt;
+	std::process::ExitStatus::from_raw(code)
 }
