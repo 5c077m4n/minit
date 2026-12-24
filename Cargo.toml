@@ -24,6 +24,10 @@ tree-sitter = "0.23"
 tree-sitter-bash = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ed25519-dalek = "2"
+rand = "0.8"
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -71,6 +71,7 @@ fn main() -> Result<()> {
 			let mut peers: Vec<String> = vec![];
 			let mut foreground = false;
 			let mut stop = false;
+			let mut psk = std::env::var("MINIT_PSK").ok();
 			let mut i = 1;
 			while i < args.len() {
 				match args[i].as_str() {
@@ -80,6 +81,10 @@ fn main() -> Result<()> {
 					}
 					"--peers" => {
 						peers = args[i + 1].split(',').map(String::from).collect();
+						i += 2;
+					}
+					"--psk" => {
+						psk = Some(args[i + 1].clone());
 						i += 2;
 					}
 					"--foreground" => {
@@ -93,10 +98,11 @@ fn main() -> Result<()> {
 					other => anyhow::bail!("unexpected arg `{other}`"),
 				}
 			}
-			serve::serve(&paths, port, peers, foreground, stop)
+			serve::serve(&paths, port, peers, foreground, stop, psk)
 		}
 		Some("pull") => {
 			let mut from = None;
+			let mut psk = std::env::var("MINIT_PSK").ok();
 			let mut positional: Vec<String> = vec![];
 			let mut i = 1;
 			while i < args.len() {
@@ -105,12 +111,17 @@ fn main() -> Result<()> {
 						from = Some(args[i + 1].clone());
 						i += 2;
 					}
+					"--psk" => {
+						psk = Some(args[i + 1].clone());
+						i += 2;
+					}
 					other => {
 						positional.push(other.into());
 						i += 1;
 					}
 				}
 			}
+			let trusted = serve::load_trusted_key(None)?;
 			let name = positional.first().context("pull which package?")?.clone();
 			serve::pull(
 				&paths,
@@ -118,10 +129,13 @@ fn main() -> Result<()> {
 					.as_str(),
 				&name,
 				positional.get(2).map(|s| s.as_str()),
+				trusted.as_ref(),
+				psk.as_deref(),
 			)
 		}
+		Some("keygen") => serve::keygen(&paths, args.iter().any(|a| a == "--force")),
 		Some("help") | None => {
-			println!("minit — agentless, daemonless, rootless package builder\n\nUSAGE:\n  minit build [config.lua]  build every package the config requests\n  minit list                list linked binaries\n  minit run --host user@host [--config f.lua]  build on a remote host over SSH\n  minit serve [--port N] [--peers a:4414,b:4414]  share built packages (daemon)\n  minit serve --stop        stop the daemon\n  minit pull NAME [VERSION] --from host:port  fetch a built package from a peer\n");
+			println!("minit — agentless, daemonless, rootless package builder\n\nUSAGE:\n  minit build [config.lua]  build every package the config requests\n  minit list                list linked binaries\n  minit run --host user@host [--config f.lua]  build on a remote host over SSH\n  minit serve [--port N] [--peers a:4414,b:4414]  share built packages (daemon)\n  minit serve --stop        stop the daemon\n  minit pull NAME [VERSION] --from host:port  fetch a built package from a peer\n  minit keygen [--force]    create the Ed25519 signing keypair (signs served packages)\n\nOPTIONS:\n  serve/pull --psk P    encrypt transfers with a pre-shared passphrase\n                        (agreed out-of-band — the key NEVER travels with the payload;\n                         also read from $MINIT_PSK)\n  pull --pubkey HEX / ~/.config/minit/trusted.pub   required to verify signed packages\n");
 			Ok(())
 		}
 		Some(other) => {
