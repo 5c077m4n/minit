@@ -1,0 +1,31 @@
+[package]
+name = "minit"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Agentless/daemonless, rootless package builder: Nix-like without the daemon — Lua-configured, SSH-capable, sha256-verified"
+repository = "https://github.com/5c077m4n/minit"
+
+[[bin]]
+name = "minit"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+dirs = "5"
+sha2 = "0.10"
+hex = "0.4"
+ureq = { version = "2", default-features = false, features = ["tls"] }
+flate2 = "1"
+tar = "0.4"
+url = "2"
+mlua = { version = "0.10", features = ["lua54", "vendored", "anyhow"] }
+tree-sitter = "0.23"
+tree-sitter-bash = "0.23"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+strip = true
+lto = true

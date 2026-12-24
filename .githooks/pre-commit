@@ -1,0 +1,12 @@
+#!/bin/sh
+# Runs clippy + rustfmt on every commit.
+# Both run through cargo, so they must be installed manually as rustup
+# components: `rustup component add clippy rustfmt`
+set -e
+cd "$(git rev-parse --show-toplevel)"
+
+echo "pre-commit: cargo fmt --check"
+cargo fmt --check
+
+echo "pre-commit: cargo clippy -- -D warnings"
+cargo clippy -- -D warnings
