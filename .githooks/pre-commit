@@ -1,12 +1,20 @@
 #!/bin/sh
-# Runs clippy + rustfmt on every commit.
-# Both run through cargo, so they must be installed manually as rustup
-# components: `rustup component add clippy rustfmt`
+# Runs rustfmt, clippy and StyLua on every commit.
+# cargo tools run through cargo, so they must be installed manually as
+# rustup components: `rustup component add clippy rustfmt`.
+# StyLua is a standalone binary: `cargo install stylua` or grab the release
+# zip from https://github.com/JohnnyMorganz/StyLua/releases
 set -e
 cd "$(git rev-parse --show-toplevel)"
 
 echo "pre-commit: cargo fmt --check"
 cargo fmt --check
+
+echo "pre-commit: stylua --check"
+# Validate all Lua in the repo; the stylua binary may live on PATH or ~/.local/bin.
+STYLUA="${STYLUA:-stylua}"
+command -v "$STYLUA" >/dev/null 2>&1 || STYLUA="$HOME/.local/bin/stylua"
+"$STYLUA" --check examples
 
 echo "pre-commit: cargo clippy -- -D warnings"
 cargo clippy -- -D warnings
