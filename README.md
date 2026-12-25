@@ -14,6 +14,10 @@ your **Lua config** drives over the `minit` API.
    - symlinks only the binaries your config lists into `~/.local/bin`.
 3. `minit.shell.needs` parses shell snippets with **tree-sitter (bash grammar)**
    so you can see which external commands a build actually requires.
+4. Configs can also use: `minit.machine` (persistent settings),
+   `minit.download` (sha256-verified), `minit.git` (clone/pull),
+   `minit.docker` / `minit.compose` — every call is one table of named
+   fields, e.g. `minit.docker.run{ image = "alpine", cmd = "uname -a" }`.
 
 Everything runs as your user, locally or on any host you can SSH into —
 no agent is installed on the remote side beyond `minit` itself.

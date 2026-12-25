@@ -40,12 +40,19 @@ Re-run this after any change to the build pipeline, sandbox, or linking.
 ```
 src/main.rs    CLI: build, list, run (SSH), serve, pull, install (SSH ship),
                keygen; Paths (XDG dirs)
-src/api.rs     Lua API via mlua: minit.build{...}, minit.fs.*, minit.shell.*,
-               minit.verify, minit.shell.needs (tree-sitter bash parsing),
-               minit.machine.{get,set} (JSON key/value store in
-               $XDG_DATA_HOME/minit/machine.json), minit.download(url, dest,
-               sha256) — verify-then-land, minit.git(url, dest, ref?) —
-               shallow clone or fetch+checkout FETCH_HEAD update
+src/api.rs     Lua API via mlua — every function takes ONE table argument with
+               named fields (self-documenting calls): minit.build{...},
+               minit.fs.{read,write,exists,mkdir,copy}{path,...},
+               minit.shell.run{cmd}, minit.shell.needs{script},
+               minit.verify{path, sha256}, minit.machine.get{key} /
+               minit.machine.set{key, value} (JSON key/value store in
+               $XDG_DATA_HOME/minit/machine.json), minit.download{url, dest,
+               sha256} — verify-then-land, minit.git{url, dest, ref?} —
+               shallow clone or fetch+checkout FETCH_HEAD update,
+               minit.docker.run{image, cmd?, argv?, volumes?, env?, workdir?,
+               remove?} / minit.docker.pull{image}, and
+               minit.compose.up{file, project?, build?} /
+               minit.compose.down{file, project?} (both need a docker daemon)
 src/build.rs   pipeline: fetch → sha256 verify → extract → Lua build callback
                (build_dir, prefix) → symlink bins into ~/.local/bin
 src/shell.rs   tree-sitter-bash extraction of command names from snippets
