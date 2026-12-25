@@ -73,7 +73,7 @@ fn wait_container_exec(
 			.exec(ExecCommand::new(cmd.to_vec()))
 			.map_err(|e| format!("exec {cmd:?}: {e}"))?;
 		match exec.exit_code() {
-			Ok(Some(code)) if code == 0 => return Ok(()),
+			Ok(Some(0)) => return Ok(()),
 			Ok(Some(code)) => return Err(format!("exec {cmd:?} exited with {code}")),
 			Ok(None) => {} // still running — poll again
 			Err(e) => return Err(format!("exec {cmd:?} exit code: {e}")),
