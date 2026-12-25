@@ -9,7 +9,7 @@ minit.build{
   bins = { "hello" },
   build = function(build_dir, prefix)
     print("building hello from", build_dir)
-    minit.shell.run(("cd %s && ./configure --prefix=%s"):format(build_dir, prefix))
-    minit.shell.run(("cd %s && make -j2 && make install"):format(build_dir))
+    minit.shell.run{ cmd = ("cd %s && ./configure --prefix=%s"):format(build_dir, prefix) }
+    minit.shell.run{ cmd = ("cd %s && make -j2 && make install"):format(build_dir) }
   end,
 }

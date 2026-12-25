@@ -82,37 +82,49 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 	}
 
 	// ---- fs ----------------------------------------------------------------
+	// All Lua functions take ONE table argument with named fields so calls
+	// are self-documenting: minit.fs.write{ path = "...", contents = "..." }.
 	let fs = lua.create_table()?;
 	fs.set(
 		"read",
-		lua.create_function(|_, p: String| -> mlua::Result<String> {
-			std::fs::read_to_string(&p).map_err(mlua::Error::external)
+		lua.create_function(|_, args: Table| -> mlua::Result<String> {
+			let path: String = named(&args, "read", "path")?;
+			std::fs::read_to_string(&path).map_err(mlua::Error::external)
 		})?,
 	)?;
 	fs.set(
 		"write",
-		lua.create_function(|_, (p, s): (String, String)| -> mlua::Result<()> {
-			std::fs::write(&p, &s).map_err(mlua::Error::external)
+		lua.create_function(|_, args: Table| -> mlua::Result<()> {
+			let path: String = named(&args, "write", "path")?;
+			let contents: String = named(&args, "write", "contents")?;
+			std::fs::write(&path, contents).map_err(mlua::Error::external)
 		})?,
 	)?;
 	fs.set(
 		"exists",
-		lua.create_function(|_, p: String| -> mlua::Result<bool> { Ok(Path::new(&p).exists()) })?,
+		lua.create_function(|_, args: Table| -> mlua::Result<bool> {
+			let path: String = named(&args, "exists", "path")?;
+			Ok(Path::new(&path).exists())
+		})?,
 	)?;
 	fs.set(
 		"mkdir",
-		lua.create_function(|_, (p, all): (String, Option<bool>)| -> mlua::Result<()> {
-			let r = if all.unwrap_or(true) {
-				std::fs::create_dir_all(&p)
+		lua.create_function(|_, args: Table| -> mlua::Result<()> {
+			let path: String = named(&args, "mkdir", "path")?;
+			let recursive: bool = named_or(&args, "mkdir", "recursive", true)?;
+			let r = if recursive {
+				std::fs::create_dir_all(&path)
 			} else {
-				std::fs::create_dir(&p)
+				std::fs::create_dir(&path)
 			};
 			r.map_err(mlua::Error::external)
 		})?,
 	)?;
 	fs.set(
 		"copy",
-		lua.create_function(|_, (from, to): (String, String)| -> mlua::Result<()> {
+		lua.create_function(|_, args: Table| -> mlua::Result<()> {
+			let from: String = named(&args, "copy", "from")?;
+			let to: String = named(&args, "copy", "to")?;
 			std::fs::copy(&from, &to)
 				.map(|_| ())
 				.map_err(mlua::Error::external)
@@ -127,7 +139,8 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 		shell.set(
 			"run",
 			lua.create_function(
-				move |_, cmd: String| -> mlua::Result<(i32, String, String)> {
+				move |_, args: Table| -> mlua::Result<(i32, String, String)> {
+					let cmd: String = named(&args, "shell.run", "cmd")?;
 					let out = crate::sandbox::run_sandboxed(&cmd, &shell_paths)
 						.map_err(mlua::Error::external)?;
 					let res = (
@@ -151,7 +164,8 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 	}
 	shell.set(
 		"needs",
-		lua.create_function(|_, script: String| -> mlua::Result<Vec<String>> {
+		lua.create_function(|_, args: Table| -> mlua::Result<Vec<String>> {
+			let script: String = named(&args, "shell.needs", "script")?;
 			Ok(crate::shell::command_names(&script))
 		})?,
 	)?;
@@ -160,12 +174,11 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 	// ---- verify (sha256) ---------------------------------------------------
 	minit.set(
 		"verify",
-		lua.create_function(
-			|_, (path, expect): (String, String)| -> mlua::Result<bool> {
-				Ok(sha256_file(&path).map_err(mlua::Error::external)?
-					== expect.trim().to_lowercase())
-			},
-		)?,
+		lua.create_function(|_, args: Table| -> mlua::Result<bool> {
+			let path: String = named(&args, "verify", "path")?;
+			let sha256: String = named(&args, "verify", "sha256")?;
+			Ok(sha256_file(&path).map_err(mlua::Error::external)? == sha256.trim().to_lowercase())
+		})?,
 	)?;
 
 	// ---- machine settings (persistent key/value store) ---------------------
@@ -174,20 +187,21 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 		let machine_paths = paths.clone();
 		machine.set(
 			"set",
-			lua.create_function(
-				move |_, (key, value): (String, mlua::Value)| -> mlua::Result<()> {
-					let json = json_from_lua(&value)?;
-					let mut store = machine_store(&machine_paths).map_err(mlua::Error::external)?;
-					store.insert(key, json);
-					write_machine_store(&machine_paths, &store).map_err(mlua::Error::external)
-				},
-			)?,
+			lua.create_function(move |_, args: Table| -> mlua::Result<()> {
+				let key: String = named(&args, "machine.set", "key")?;
+				let value: mlua::Value = named(&args, "machine.set", "value")?;
+				let json = json_from_lua(&value)?;
+				let mut store = machine_store(&machine_paths).map_err(mlua::Error::external)?;
+				store.insert(key, json);
+				write_machine_store(&machine_paths, &store).map_err(mlua::Error::external)
+			})?,
 		)?;
 		let machine_paths = paths.clone();
 		let lua_handle = lua.clone();
 		machine.set(
 			"get",
-			lua.create_function(move |_, key: String| -> mlua::Result<mlua::Value> {
+			lua.create_function(move |_, args: Table| -> mlua::Result<mlua::Value> {
+				let key: String = named(&args, "machine.get", "key")?;
 				let store = machine_store(&machine_paths).map_err(mlua::Error::external)?;
 				match store.get(&key) {
 					Some(json) => Ok(json_to_lua(&lua_handle, json)?),
@@ -203,11 +217,12 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 		let dl_paths = paths.clone();
 		minit.set(
 			"download",
-			lua.create_function(
-				move |_, (url, dest, expect): (String, String, String)| -> mlua::Result<()> {
-					download_to(&url, &dest, &expect, &dl_paths).map_err(mlua::Error::external)
-				},
-			)?,
+			lua.create_function(move |_, args: Table| -> mlua::Result<()> {
+				let url: String = named(&args, "download", "url")?;
+				let dest: String = named(&args, "download", "dest")?;
+				let sha256: String = named(&args, "download", "sha256")?;
+				download_to(&url, &dest, &sha256, &dl_paths).map_err(mlua::Error::external)
+			})?,
 		)?;
 	}
 
@@ -216,14 +231,12 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 		let git_paths = paths.clone();
 		minit.set(
 			"git",
-			lua.create_function(
-				move |_,
-				      (url, dest, git_ref): (String, String, Option<String>)|
-				      -> mlua::Result<()> {
-					git_sync(&url, &dest, git_ref.as_deref(), &git_paths)
-						.map_err(mlua::Error::external)
-				},
-			)?,
+			lua.create_function(move |_, args: Table| -> mlua::Result<()> {
+				let url: String = named(&args, "git", "url")?;
+				let dest: String = named(&args, "git", "dest")?;
+				let git_ref: Option<String> = args.get("ref").ok();
+				git_sync(&url, &dest, git_ref.as_deref(), &git_paths).map_err(mlua::Error::external)
+			})?,
 		)?;
 	}
 
@@ -238,6 +251,24 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 
 	lua.globals().set("minit", minit)?;
 	Ok(())
+}
+
+/// Reads a required named field off a single-table Lua argument, failing with
+/// a self-describing message like `minit.verify: missing field `sha256``.
+fn named<T: mlua::FromLua>(args: &Table, func: &str, field: &str) -> mlua::Result<T> {
+	args.get(field).map_err(|e| {
+		mlua::Error::RuntimeError(format!("minit.{func}: missing field `{field}` ({e})"))
+	})
+}
+
+/// Like `named`, but for optional fields with a default value.
+fn named_or<T: mlua::FromLua>(
+	args: &Table,
+	_func: &str,
+	field: &str,
+	default: T,
+) -> mlua::Result<T> {
+	Ok(args.get(field).unwrap_or(default))
 }
 
 pub fn sha256_file(path: &str) -> Result<String> {

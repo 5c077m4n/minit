@@ -29,8 +29,8 @@ minit.build{
   sha256 = "<sha256 of that tarball>",
   bins = { "hello" },
   build = function(build_dir, prefix)
-    minit.shell.run(("cd %s && ./configure --prefix=%s"):format(build_dir, prefix))
-    minit.shell.run(("cd %s && make && make install"):format(build_dir))
+    minit.shell.run{ cmd = ("cd %s && ./configure --prefix=%s"):format(build_dir, prefix) }
+    minit.shell.run{ cmd = ("cd %s && make && make install"):format(build_dir) }
   end,
 }
 ```
