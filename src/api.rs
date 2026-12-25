@@ -171,6 +171,101 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 	)?;
 	minit.set("shell", shell)?;
 
+	// ---- docker / docker compose ------------------------------------------
+	let docker = lua.create_table()?;
+	{
+		docker.set(
+			"run",
+			lua.create_function(
+				move |_, args: Table| -> mlua::Result<(i32, String, String)> {
+					let image: String = named(&args, "docker.run", "image")?;
+					let cmd: Option<String> = args.get("cmd").ok();
+					let argv: Option<Vec<String>> = args.get("args").ok();
+					let volumes: Option<Vec<String>> = args.get("volumes").ok();
+					let env: Option<Vec<String>> = args.get("env").ok();
+					let workdir: Option<String> = args.get("workdir").ok();
+					let remove: bool = args.get("remove").unwrap_or(true);
+					let spec = DockerRunSpec {
+						image: image.clone(),
+						cmd,
+						argv,
+						volumes,
+						env,
+						workdir,
+						remove,
+					};
+					let out = docker_run(&spec).map_err(mlua::Error::external)?;
+					let code = out.status.code().unwrap_or(1);
+					let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+					let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+					if code != 0 {
+						return Err(mlua::Error::external(anyhow::anyhow!(
+							"docker run {image} failed ({code}):\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+						)));
+					}
+					Ok((code, stdout, stderr))
+				},
+			)?,
+		)?;
+		let docker_paths = paths.clone();
+		docker.set(
+			"pull",
+			lua.create_function(move |_, args: Table| -> mlua::Result<()> {
+				let image: String = named(&args, "docker.pull", "image")?;
+				let out = run_tool(&["docker", "pull", &image], None, &docker_paths)
+					.map_err(mlua::Error::external)?;
+				if !out.status.success() {
+					return Err(mlua::Error::external(anyhow::anyhow!(
+						"docker pull {image} failed:\n{}",
+						String::from_utf8_lossy(&out.stderr)
+					)));
+				}
+				Ok(())
+			})?,
+		)?;
+	}
+	minit.set("docker", docker)?;
+
+	let compose = lua.create_table()?;
+	{
+		let compose_paths = paths.clone();
+		compose.set(
+			"up",
+			lua.create_function(move |_, args: Table| -> mlua::Result<()> {
+				let file: String = named(&args, "compose.up", "file")?;
+				let project: Option<String> = args.get("project").ok();
+				let build: bool = args.get("build").unwrap_or(true);
+				let out = compose_cmd(&file, &project, "up", &["-d"], build, &compose_paths)
+					.map_err(mlua::Error::external)?;
+				if !out.status.success() {
+					return Err(mlua::Error::external(anyhow::anyhow!(
+						"docker compose up failed:\n{}",
+						String::from_utf8_lossy(&out.stderr)
+					)));
+				}
+				Ok(())
+			})?,
+		)?;
+		let compose_paths = paths.clone();
+		compose.set(
+			"down",
+			lua.create_function(move |_, args: Table| -> mlua::Result<()> {
+				let file: String = named(&args, "compose.down", "file")?;
+				let project: Option<String> = args.get("project").ok();
+				let out = compose_cmd(&file, &project, "down", &[], false, &compose_paths)
+					.map_err(mlua::Error::external)?;
+				if !out.status.success() {
+					return Err(mlua::Error::external(anyhow::anyhow!(
+						"docker compose down failed:\n{}",
+						String::from_utf8_lossy(&out.stderr)
+					)));
+				}
+				Ok(())
+			})?,
+		)?;
+	}
+	minit.set("compose", compose)?;
+
 	// ---- verify (sha256) ---------------------------------------------------
 	minit.set(
 		"verify",
@@ -396,7 +491,93 @@ fn download_to(url: &str, dest: &str, expect: &str, paths: &crate::Paths) -> Res
 	Ok(())
 }
 
-// ---- git -----------------------------------------------------------------------
+// ---- docker / docker compose --------------------------------------------------
+
+/// Shared runner for external tools (git, docker, docker compose).
+/// Captures output; the caller decides what stderr text to report.
+fn run_tool(
+	args: &[&str],
+	cwd: Option<&Path>,
+	_paths: &crate::Paths,
+) -> Result<std::process::Output> {
+	let mut cmd = Command::new(args.first().context("empty command")?);
+	if let Some(d) = cwd {
+		cmd.current_dir(d);
+	}
+	let out = cmd
+		.args(&args[1..])
+		.output()
+		.with_context(|| format!("running {} (is it installed?)", args.first().unwrap_or(&"")))?;
+	Ok(out)
+}
+
+/// Everything `minit.docker.run{...}` accepts, read from the Lua table.
+struct DockerRunSpec {
+	image: String,
+	cmd: Option<String>,
+	argv: Option<Vec<String>>,
+	volumes: Option<Vec<String>>,
+	env: Option<Vec<String>>,
+	workdir: Option<String>,
+	remove: bool,
+}
+
+fn docker_run(spec: &DockerRunSpec) -> Result<std::process::Output> {
+	// Build `docker run [flags] image [sh -c CMD] [ARG...]` with a full
+	// Vec<String> so every flag is explicit, then execute without argv[0].
+	let mut args: Vec<String> = vec!["run".into()];
+	if spec.remove {
+		args.push("--rm".into());
+	}
+	if let Some(vols) = &spec.volumes {
+		for v in vols {
+			args.push("--volume".into());
+			args.push(v.clone());
+		}
+	}
+	if let Some(vars) = &spec.env {
+		for v in vars {
+			args.push("--env".into());
+			args.push(v.clone());
+		}
+	}
+	if let Some(w) = &spec.workdir {
+		args.push("--workdir".into());
+		args.push(w.clone());
+	}
+	args.push(spec.image.clone());
+	if let Some(c) = &spec.cmd {
+		args.extend(["sh".into(), "-c".into(), c.clone()]);
+	}
+	if let Some(a) = &spec.argv {
+		args.extend(a.iter().cloned());
+	}
+	let out = Command::new("docker")
+		.args(&args)
+		.output()
+		.context("running docker (is it installed and is the daemon up?)")?;
+	Ok(out)
+}
+
+fn compose_cmd(
+	file: &str,
+	project: &Option<String>,
+	sub: &str,
+	extra: &[&str],
+	build: bool,
+	paths: &crate::Paths,
+) -> Result<std::process::Output> {
+	let mut args: Vec<&str> = vec!["compose", "-f", file];
+	if let Some(p) = project {
+		args.extend(["-p", p]);
+	}
+	args.push(sub);
+	args.extend(extra);
+	if build && sub == "up" {
+		args.push("--build");
+	}
+	run_tool(&args, None, paths)
+}
 
 /// Shallow-clones `url` into `dest`, or updates an existing checkout:
 /// `git fetch` + hard reset to the requested ref (default: origin's HEAD).
