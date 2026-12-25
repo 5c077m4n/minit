@@ -313,7 +313,11 @@ fn store_entries(
 }
 
 /// Tarball of an installed package, built in memory, hashed before sending.
-fn package_tar(paths: &crate::Paths, name: &str, version: &str) -> Result<(Vec<u8>, String)> {
+pub(crate) fn package_tar(
+	paths: &crate::Paths,
+	name: &str,
+	version: &str,
+) -> Result<(Vec<u8>, String)> {
 	let dir = paths.store.join(name).join(version);
 	anyhow::ensure!(dir.is_dir(), "package {name}/{version} not in store");
 	let mut tar = tar::Builder::new(Vec::new());

@@ -5,6 +5,7 @@ mod build;
 mod sandbox;
 mod serve;
 mod shell;
+mod ship;
 
 /// XDG paths (all user-local, never root, never a daemon).
 #[derive(Clone)]
@@ -135,8 +136,37 @@ fn main() -> Result<()> {
 			)
 		}
 		Some("keygen") => serve::keygen(&paths, args.iter().any(|a| a == "--force")),
+		Some("install") => {
+			let mut host = None;
+			let mut package = None;
+			let mut port = None;
+			let mut i = 1;
+			while i < args.len() {
+				match args[i].as_str() {
+					"--host" => {
+						host = Some(args[i + 1].clone());
+						i += 2;
+					}
+					"--package" => {
+						package = Some(args[i + 1].clone());
+						i += 2;
+					}
+					"--port" => {
+						port = Some(args[i + 1].clone());
+						i += 2;
+					}
+					other => anyhow::bail!("unexpected arg `{other}`"),
+				}
+			}
+			ship::install_remote(
+				&paths,
+				host.context("--host user@host is required")?.as_str(),
+				package.as_deref(),
+				port.as_deref(),
+			)
+		}
 		Some("help") | None => {
-			println!("minit — agentless, daemonless, rootless package builder\n\nUSAGE:\n  minit build [config.lua]  build every package the config requests\n  minit list                list linked binaries\n  minit run --host user@host [--config f.lua]  build on a remote host over SSH\n  minit serve [--port N] [--peers a:4414,b:4414]  share built packages (daemon)\n  minit serve --stop        stop the daemon\n  minit pull NAME [VERSION] --from host:port  fetch a built package from a peer\n  minit keygen [--force]    create the Ed25519 signing keypair (signs served packages)\n\nOPTIONS:\n  serve/pull --psk P    encrypt transfers with a pre-shared passphrase\n                        (agreed out-of-band — the key NEVER travels with the payload;\n                         also read from $MINIT_PSK)\n  pull --pubkey HEX / ~/.config/minit/trusted.pub   required to verify signed packages\n");
+			println!("minit — agentless, daemonless, rootless package builder\n\nUSAGE:\n  minit build [config.lua]  build every package the config requests\n  minit list                list linked binaries\n  minit run --host user@host [--config f.lua]  build on a remote host over SSH\n  minit serve [--port N] [--peers a:4414,b:4414]  share built packages (daemon)\n  minit serve --stop        stop the daemon\n  minit pull NAME [VERSION] --from host:port  fetch a built package from a peer\n  minit keygen [--force]    create the Ed25519 signing keypair (signs served packages)\n  minit install --host user@host [--package NAME]  build locally, ship over SSH,\n                            sha256-verify remotely, link into remote ~/.local/bin\n\nOPTIONS:\n  serve/pull --psk P    encrypt transfers with a pre-shared passphrase\n                        (agreed out-of-band — the key NEVER travels with the payload;\n                         also read from $MINIT_PSK)\n  pull --pubkey HEX / ~/.config/minit/trusted.pub   required to verify signed packages\n");
 			Ok(())
 		}
 		Some(other) => {

@@ -33,6 +33,13 @@ hkdf = "0.12"
 landlock = "0.4"
 testcontainers = { version = "0.27", default-features = false, features = ["blocking"] }
 
+[features]
+default = []
+# microsandbox microVM tier: requires an `msb server` on the host and the
+# `msb` CLI in PATH. Runs builds in hardware-isolated microVMs (KVM on Linux,
+# Hypervisor.framework on Apple Silicon macs).
+sandbox-msb = []
+
 [lints.rust]
 unsafe_code = "forbid"
 
