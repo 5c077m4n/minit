@@ -4,6 +4,7 @@ use mlua::{Lua, Table, Value};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::path::Path;
+use std::process::Command;
 use std::rc::Rc;
 
 /// A package the config asked for.
@@ -167,6 +168,65 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 		)?,
 	)?;
 
+	// ---- machine settings (persistent key/value store) ---------------------
+	let machine = lua.create_table()?;
+	{
+		let machine_paths = paths.clone();
+		machine.set(
+			"set",
+			lua.create_function(
+				move |_, (key, value): (String, mlua::Value)| -> mlua::Result<()> {
+					let json = json_from_lua(&value)?;
+					let mut store = machine_store(&machine_paths).map_err(mlua::Error::external)?;
+					store.insert(key, json);
+					write_machine_store(&machine_paths, &store).map_err(mlua::Error::external)
+				},
+			)?,
+		)?;
+		let machine_paths = paths.clone();
+		let lua_handle = lua.clone();
+		machine.set(
+			"get",
+			lua.create_function(move |_, key: String| -> mlua::Result<mlua::Value> {
+				let store = machine_store(&machine_paths).map_err(mlua::Error::external)?;
+				match store.get(&key) {
+					Some(json) => Ok(json_to_lua(&lua_handle, json)?),
+					None => Ok(mlua::Value::Nil),
+				}
+			})?,
+		)?;
+	}
+	minit.set("machine", machine)?;
+
+	// ---- download with mandatory sha256 verification ------------------------
+	{
+		let dl_paths = paths.clone();
+		minit.set(
+			"download",
+			lua.create_function(
+				move |_, (url, dest, expect): (String, String, String)| -> mlua::Result<()> {
+					download_to(&url, &dest, &expect, &dl_paths).map_err(mlua::Error::external)
+				},
+			)?,
+		)?;
+	}
+
+	// ---- git clone/pull into the cache --------------------------------------
+	{
+		let git_paths = paths.clone();
+		minit.set(
+			"git",
+			lua.create_function(
+				move |_,
+				      (url, dest, git_ref): (String, String, Option<String>)|
+				      -> mlua::Result<()> {
+					git_sync(&url, &dest, git_ref.as_deref(), &git_paths)
+						.map_err(mlua::Error::external)
+				},
+			)?,
+		)?;
+	}
+
 	minit.set(
 		"cache_dir",
 		lua.create_string(paths.cache.display().to_string())?,
@@ -185,4 +245,205 @@ pub fn sha256_file(path: &str) -> Result<String> {
 	let mut h = Sha256::new();
 	h.update(&bytes);
 	Ok(hex::encode(h.finalize()))
+}
+
+// ---- machine settings --------------------------------------------------------
+
+fn machine_store_path(paths: &crate::Paths) -> std::path::PathBuf {
+	paths.store.join("machine.json")
+}
+
+/// Reads the machine settings store (empty map when missing).
+fn machine_store(
+	paths: &crate::Paths,
+) -> Result<std::collections::BTreeMap<String, serde_json::Value>> {
+	let path = machine_store_path(paths);
+	if !path.exists() {
+		return Ok(std::collections::BTreeMap::new());
+	}
+	let text =
+		std::fs::read_to_string(&path).with_context(|| "reading machine settings".to_string())?;
+	serde_json::from_str(&text).with_context(|| "parsing machine settings".to_string())
+}
+
+fn write_machine_store(
+	paths: &crate::Paths,
+	store: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<()> {
+	let path = machine_store_path(paths);
+	std::fs::create_dir_all(path.parent().context("store parent")?)?;
+	std::fs::write(&path, serde_json::to_string_pretty(store)?)
+		.with_context(|| "writing machine settings".to_string())?;
+	Ok(())
+}
+
+fn json_from_lua(value: &mlua::Value) -> mlua::Result<serde_json::Value> {
+	Ok(match value {
+		mlua::Value::Nil => serde_json::Value::Null,
+		mlua::Value::Boolean(b) => serde_json::Value::Bool(*b),
+		mlua::Value::Integer(i) => serde_json::Value::from(*i),
+		mlua::Value::Number(n) => serde_json::Value::from(*n),
+		mlua::Value::String(s) => serde_json::Value::String(s.to_str()?.to_owned()),
+		mlua::Value::Table(t) => {
+			let mut map = serde_json::Map::new();
+			for pair in t.clone().pairs::<mlua::Value, mlua::Value>() {
+				let (k, v) = pair?;
+				let key = match k {
+					mlua::Value::String(s) => s.to_str()?.to_owned(),
+					mlua::Value::Integer(i) => i.to_string(),
+					other => {
+						return Err(mlua::Error::RuntimeError(format!(
+							"unsupported setting key {other:?}"
+						)))
+					}
+				};
+				map.insert(key, json_from_lua(&v)?);
+			}
+			serde_json::Value::Object(map)
+		}
+		other => {
+			return Err(mlua::Error::RuntimeError(format!(
+				"unsupported setting value {other:?}"
+			)))
+		}
+	})
+}
+
+fn json_to_lua(lua: &Lua, json: &serde_json::Value) -> mlua::Result<mlua::Value> {
+	Ok(match json {
+		serde_json::Value::Null => mlua::Value::Nil,
+		serde_json::Value::Bool(b) => mlua::Value::Boolean(*b),
+		serde_json::Value::Number(n) => {
+			if let Some(i) = n.as_i64() {
+				mlua::Value::Integer(i)
+			} else {
+				mlua::Value::Number(n.as_f64().unwrap_or(0.0))
+			}
+		}
+		serde_json::Value::String(s) => mlua::Value::String(lua.create_string(s)?),
+		serde_json::Value::Object(map) => {
+			let t = lua.create_table()?;
+			for (k, v) in map {
+				t.set(k.as_str(), json_to_lua(lua, v)?)?;
+			}
+			mlua::Value::Table(t)
+		}
+		serde_json::Value::Array(items) => {
+			let t = lua.create_table()?;
+			for (i, v) in items.iter().enumerate() {
+				t.set(i + 1, json_to_lua(lua, v)?)?;
+			}
+			mlua::Value::Table(t)
+		}
+	})
+}
+
+// ---- download -----------------------------------------------------------------
+
+/// Streams `url` into the cache tmp dir, sha256-verifies the bytes, and only
+/// then moves the file to `dest`. The verified file is what lands on disk.
+fn download_to(url: &str, dest: &str, expect: &str, paths: &crate::Paths) -> Result<()> {
+	let resp = ureq::get(url).call().context(format!("GET {url}"))?;
+	let mut reader = resp.into_reader();
+	let mut tmp = paths.cache.clone();
+	std::fs::create_dir_all(&tmp)?;
+	tmp.push(format!("download-{}", std::process::id()));
+	{
+		let mut out = std::fs::File::create(&tmp).context("creating download temp")?;
+		std::io::copy(&mut reader, &mut out).context("streaming download")?;
+	}
+	// Verify the file that was WRITTEN, not the stream (full-file hash).
+	let got = sha256_file(tmp.to_str().context("tmp path")?)?;
+	anyhow::ensure!(
+		got == expect.trim().to_lowercase(),
+		"sha256 mismatch for {url}: want {expect}, got {got}"
+	);
+	if let Some(parent) = Path::new(dest).parent() {
+		std::fs::create_dir_all(parent)?;
+	}
+	std::fs::rename(&tmp, dest).with_context(|| format!("moving into {dest}"))?;
+	Ok(())
+}
+
+// ---- git -----------------------------------------------------------------------
+
+/// Shallow-clones `url` into `dest`, or updates an existing checkout:
+/// `git fetch` + hard reset to the requested ref (default: origin's HEAD).
+fn git_sync(url: &str, dest: &str, git_ref: Option<&str>, paths: &crate::Paths) -> Result<()> {
+	let run = |args: &[&str], cwd: Option<&Path>| -> Result<std::process::Output> {
+		let mut cmd = Command::new("git");
+		cmd.arg("-c").arg("advice.detachedHead=false");
+		if let Some(d) = cwd {
+			cmd.current_dir(d);
+		}
+		let out = cmd
+			.args(args)
+			.env("GIT_TERMINAL_PROMPT", "0")
+			.output()
+			.context("running git (is it installed?)")?;
+		anyhow::ensure!(
+			out.status.success(),
+			"git {} failed:\n{}",
+			args.first().unwrap_or(&""),
+			String::from_utf8_lossy(&out.stderr)
+		);
+		Ok(out)
+	};
+	let d = Path::new(dest);
+	if d.join(".git").exists() {
+		if let Some(r) = git_ref {
+			run(&["fetch", "--force", "--depth", "1", "origin", r], Some(d))?;
+		} else {
+			run(&["fetch", "--all", "--force"], Some(d))?;
+		}
+		run(&["checkout", "--force", "FETCH_HEAD"], Some(d))?;
+	} else {
+		std::fs::create_dir_all(d.parent().context("git clone destination parent")?)?;
+		let mut args = vec!["clone", "--depth", "1"];
+		if let Some(r) = git_ref {
+			args.extend(["--branch", r]);
+		}
+		args.push(url);
+		args.push(dest);
+		run(&args, None)?;
+	}
+	let _ = paths; // reserved: future cache bookkeeping
+	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn test_paths() -> crate::Paths {
+		let base = std::env::temp_dir().join(format!("minit-api-{}", std::process::id()));
+		crate::Paths {
+			cache: base.clone(),
+			store: base.join("store"),
+			links: base.join("bin"),
+			config: base.join("cfg"),
+		}
+	}
+
+	#[test]
+	fn machine_store_roundtrip() {
+		let paths = test_paths();
+		let key = "brightness";
+		let mut store = machine_store(&paths).unwrap();
+		store.insert(key.into(), serde_json::json!({"level": 70, "mode": "auto"}));
+		write_machine_store(&paths, &store).unwrap();
+		let loaded = machine_store(&paths).unwrap();
+		assert_eq!(loaded[key]["level"], 70);
+		assert_eq!(loaded[key]["mode"], "auto");
+		let _ = std::fs::remove_dir_all(&paths.cache);
+	}
+
+	#[test]
+	fn json_lua_conversion() {
+		let lua = Lua::new();
+		let json = serde_json::json!({"name": "gpu", "n": 2, "on": true});
+		let value = json_to_lua(&lua, &json).unwrap();
+		let back = json_from_lua(&value).unwrap();
+		assert_eq!(back, json);
+	}
 }

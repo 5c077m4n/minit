@@ -41,7 +41,11 @@ Re-run this after any change to the build pipeline, sandbox, or linking.
 src/main.rs    CLI: build, list, run (SSH), serve, pull, install (SSH ship),
                keygen; Paths (XDG dirs)
 src/api.rs     Lua API via mlua: minit.build{...}, minit.fs.*, minit.shell.*,
-               minit.verify, minit.shell.needs (tree-sitter bash parsing)
+               minit.verify, minit.shell.needs (tree-sitter bash parsing),
+               minit.machine.{get,set} (JSON key/value store in
+               $XDG_DATA_HOME/minit/machine.json), minit.download(url, dest,
+               sha256) — verify-then-land, minit.git(url, dest, ref?) —
+               shallow clone or fetch+checkout FETCH_HEAD update
 src/build.rs   pipeline: fetch → sha256 verify → extract → Lua build callback
                (build_dir, prefix) → symlink bins into ~/.local/bin
 src/shell.rs   tree-sitter-bash extraction of command names from snippets
@@ -76,8 +80,10 @@ return `Err` when unusable so the next tier runs:
 - **`unsafe_code = "forbid"`** (Cargo `[lints]`): no `unsafe`, no raw
   pointers. Share state with mlua closures via `Rc<RefCell<...>>`.
 - **Every artifact is sha256-verified before it is unpacked, executed, or
-  linked** — sources, p2p transfers, SSH installs. Transfer digests are
-  computed over the exact bytes sent (tar.gz built in memory, hashed, sent).
+  linked** — sources, p2p transfers, SSH installs, `minit.download`. Transfer
+  digests are computed over the exact bytes sent (tar.gz built in memory,
+  hashed, sent); downloads are hashed from the temp file and only moved to
+  their destination when the hash matches.
 - **Ed25519 signatures** sign the plaintext digest; clients refuse signed
   packages when no trusted key (`~/.config/minit/trusted.pub` / `--pubkey`).
 - **PSK encryption (ChaCha20-Poly1305, HKDF-SHA256)** never sends the key
