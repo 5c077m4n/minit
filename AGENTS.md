@@ -48,8 +48,9 @@ src/shell.rs   tree-sitter-bash extraction of command names from snippets
 src/sandbox.rs build-command sandbox: trait BuildSandbox, tier chain
 src/serve.rs   p2p: `minit serve` daemon (manifest.json + /pkg/... over HTTP),
                `minit pull`, Ed25519 signing (keygen), PSK encryption
-src/ship.rs    `minit install --host` — locally built packages shipped over
-               SSH, sha256-verified remotely, linked on the remote
+src/ship.rs    `minit install --host` — locally built packages bundled into ONE
+               tar.gz, shipped over SSH, sha256-verified remotely, linked on
+               the remote
 ```
 
 ### Sandbox tiers (src/sandbox.rs)
