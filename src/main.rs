@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 
 mod api;
 mod build;
+mod manage;
 mod sandbox;
 mod serve;
 mod shell;
@@ -136,6 +137,56 @@ fn main() -> Result<()> {
 			)
 		}
 		Some("keygen") => serve::keygen(&paths, args.iter().any(|a| a == "--force")),
+		Some("remove") => {
+			let mut name = None;
+			let mut version = None;
+			let mut i = 1;
+			while i < args.len() {
+				match args[i].as_str() {
+					"--version" => {
+						version = Some(args[i + 1].clone());
+						i += 2;
+					}
+					other if name.is_none() && !other.starts_with('-') => {
+						name = Some(other.to_string());
+						i += 1;
+					}
+					other => anyhow::bail!("unexpected arg `{other}`"),
+				}
+			}
+			manage::remove(
+				&paths,
+				name.context("package NAME is required")?.as_str(),
+				version.as_deref(),
+			)
+		}
+		Some("search") => {
+			let mut term = None;
+			let mut from = None;
+			let mut i = 1;
+			while i < args.len() {
+				match args[i].as_str() {
+					"--from" => {
+						from = Some(args[i + 1].clone());
+						i += 2;
+					}
+					other if term.is_none() && !other.starts_with('-') => {
+						term = Some(other.to_string());
+						i += 1;
+					}
+					other => anyhow::bail!("unexpected arg `{other}`"),
+				}
+			}
+			manage::search(
+				&paths,
+				term.context("a search TERM is required")?.as_str(),
+				from.as_deref(),
+			)
+		}
+		Some("env") => {
+			manage::env_script(&paths);
+			Ok(())
+		}
 		Some("install") => {
 			let mut host = None;
 			let mut package = None;
@@ -166,7 +217,7 @@ fn main() -> Result<()> {
 			)
 		}
 		Some("help") | None => {
-			println!("minit — agentless, daemonless, rootless package builder\n\nUSAGE:\n  minit build [config.lua]  build every package the config requests\n  minit list                list linked binaries\n  minit run --host user@host [--config f.lua]  build on a remote host over SSH\n  minit serve [--port N] [--peers a:4414,b:4414]  share built packages (daemon)\n  minit serve --stop        stop the daemon\n  minit pull NAME [VERSION] --from host:port  fetch a built package from a peer\n  minit keygen [--force]    create the Ed25519 signing keypair (signs served packages)\n  minit install --host user@host [--package NAME]  build locally, ship over SSH,\n                            sha256-verify remotely, link into remote ~/.local/bin\n\nOPTIONS:\n  serve/pull --psk P    encrypt transfers with a pre-shared passphrase\n                        (agreed out-of-band — the key NEVER travels with the payload;\n                         also read from $MINIT_PSK)\n  pull --pubkey HEX / ~/.config/minit/trusted.pub   required to verify signed packages\n");
+			println!("minit — agentless, daemonless, rootless package builder\n\nUSAGE:\n  minit build [config.lua]  build every package the config requests\n  minit list                list linked binaries\n  minit remove NAME [--version V]  uninstall: drop its versions and the\n                            ~/.local/bin links that point into them\n  minit search TERM [--from host:port]  search the local store (or a peer's\n                            manifest) for packages by name\n  minit env                 print a shell snippet (eval it) that puts\n                            ~/.local/bin on PATH — idempotent\n  minit run --host user@host [--config f.lua]  build on a remote host over SSH\n  minit serve [--port N] [--peers a:4414,b:4414]  share built packages (daemon)\n  minit serve --stop        stop the daemon\n  minit pull NAME [VERSION] --from host:port  fetch a built package from a peer\n  minit keygen [--force]    create the Ed25519 signing keypair (signs served packages)\n  minit install --host user@host [--package NAME]  build locally, ship over SSH,\n                            sha256-verify remotely, link into remote ~/.local/bin\n\nOPTIONS:\n  serve/pull --psk P    encrypt transfers with a pre-shared passphrase\n                        (agreed out-of-band — the key NEVER travels with the payload;\n                         also read from $MINIT_PSK)\n  pull --pubkey HEX / ~/.config/minit/trusted.pub   required to verify signed packages\n");
 			Ok(())
 		}
 		Some(other) => {
