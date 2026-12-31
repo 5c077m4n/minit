@@ -57,10 +57,21 @@ fn main() -> Result<()> {
 
 	match args.first().map(String::as_str) {
 		Some("build") => {
-			let cfg_path = args
-				.get(1)
-				.map(String::from)
-				.unwrap_or_else(|| paths.config.display().to_string());
+			let mut cfg_path: Option<String> = None;
+			let mut allow_shell =
+				env::var("MINIT_ALLOW_SHELL").is_ok_and(|v| v == "1" || v == "true");
+			for a in &args[1..] {
+				match a.as_str() {
+					"--allow-shell" => allow_shell = true,
+					other if other == "-c" || other == "--config" => {}
+					other if other.starts_with('-') => {
+						bail!("unexpected arg `{other}`")
+					}
+					other => cfg_path = Some(other.to_string()),
+				}
+			}
+			api::set_allow_shell(allow_shell);
+			let cfg_path = cfg_path.unwrap_or_else(|| paths.config.display().to_string());
 			let code = fs::read_to_string(&cfg_path)
 				.with_context(|| format!("reading config {}", cfg_path))?;
 			build::run(&paths, &code)
@@ -221,7 +232,9 @@ fn main() -> Result<()> {
 			)
 		}
 		Some("help") | None => {
-			println!("minit — agentless, daemonless, rootless package builder\n\nUSAGE:\n  minit build [config.lua]  build every package the config requests\n  minit list                list linked binaries\n  minit remove NAME [--version V]  uninstall: drop its versions and the\n                            ~/.local/bin links that point into them\n  minit search TERM [--from host:port]  search the local store (or a peer's\n                            manifest) for packages by name\n  minit env                 print a shell snippet (eval it) that puts\n                            ~/.local/bin on PATH — idempotent\n  minit run --host user@host [--config f.lua]  build on a remote host over SSH\n  minit serve [--port N] [--peers a:4414,b:4414]  share built packages (daemon)\n  minit serve --stop        stop the daemon\n  minit pull NAME [VERSION] --from host:port  fetch a built package from a peer\n  minit keygen [--force]    create the Ed25519 signing keypair (signs served packages)\n  minit install --host user@host [--package NAME]  build locally, ship over SSH,\n                            sha256-verify remotely, link into remote ~/.local/bin\n\nOPTIONS:\n  serve/pull --psk P    encrypt transfers with a pre-shared passphrase\n                        (agreed out-of-band — the key NEVER travels with the payload;\n                         also read from $MINIT_PSK)\n  pull --pubkey HEX / ~/.config/minit/trusted.pub   required to verify signed packages\n");
+			println!("minit — agentless, daemonless, rootless package builder\n\nUSAGE:\n  minit build [--allow-shell] [config.lua]  build the config's packages —
+                            shell.run / os.execute / io.popen are opt-in via
+                            --allow-shell (or MINIT_ALLOW_SHELL=1)\n  minit list                list linked binaries\n  minit remove NAME [--version V]  uninstall: drop its versions and the\n                            ~/.local/bin links that point into them\n  minit search TERM [--from host:port]  search the local store (or a peer's\n                            manifest) for packages by name\n  minit env                 print a shell snippet (eval it) that puts\n                            ~/.local/bin on PATH — idempotent\n  minit run --host user@host [--config f.lua]  build on a remote host over SSH\n  minit serve [--port N] [--peers a:4414,b:4414]  share built packages (daemon)\n  minit serve --stop        stop the daemon\n  minit pull NAME [VERSION] --from host:port  fetch a built package from a peer\n  minit keygen [--force]    create the Ed25519 signing keypair (signs served packages)\n  minit install --host user@host [--package NAME]  build locally, ship over SSH,\n                            sha256-verify remotely, link into remote ~/.local/bin\n\nOPTIONS:\n  serve/pull --psk P    encrypt transfers with a pre-shared passphrase\n                        (agreed out-of-band — the key NEVER travels with the payload;\n                         also read from $MINIT_PSK)\n  pull --pubkey HEX / ~/.config/minit/trusted.pub   required to verify signed packages\n");
 			Ok(())
 		}
 		Some(other) => {
@@ -235,6 +248,7 @@ fn main() -> Result<()> {
 fn remote_run(args: &[String], paths: &Paths) -> Result<()> {
 	let mut host: Option<String> = None;
 	let mut cfg: Option<String> = None;
+	let mut allow_shell = false;
 	let mut i = 1;
 	while i < args.len() {
 		match args[i].as_str() {
@@ -246,6 +260,10 @@ fn remote_run(args: &[String], paths: &Paths) -> Result<()> {
 				cfg = Some(args[i + 1].clone());
 				i += 2;
 			}
+			"--allow-shell" => {
+				allow_shell = true;
+				i += 1;
+			}
 			other => bail!("unexpected arg `{other}`"),
 		}
 	}
@@ -254,14 +272,22 @@ fn remote_run(args: &[String], paths: &Paths) -> Result<()> {
 	let code =
 		fs::read_to_string(&cfg_path).with_context(|| format!("reading config {}", cfg_path))?;
 
+	// Propagate the local opt-in to the remote build.
+	let shell_flag =
+		if allow_shell || env::var("MINIT_ALLOW_SHELL").is_ok_and(|v| v == "1" || v == "true") {
+			" --allow-shell"
+		} else {
+			""
+		};
+
 	let status = process::Command::new("ssh")
-        .args([
-            &host,
-            &format!(
-                "mkdir -p ~/.config/minit && cat > ~/.config/minit/config.lua && command -v minit >/dev/null 2>&1 && minit build || echo 'minit not installed on {host}' >&2"
-            ),
-        ])
-        .stdin(process::Stdio::piped())
+		.args([
+			&host,
+			&format!(
+				"mkdir -p ~/.config/minit && cat > ~/.config/minit/config.lua && command -v minit >/dev/null 2>&1 && minit build{shell_flag} || echo 'minit not installed on {host}' >&2"
+			),
+		])
+		.stdin(process::Stdio::piped())
         .spawn()
         .and_then(|mut child| {
             use std::io::Write;

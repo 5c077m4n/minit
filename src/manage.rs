@@ -135,6 +135,7 @@ mod tests {
 	use super::*;
 	use crate::Paths;
 	use std::env;
+	use std::os::unix::fs::symlink;
 	use std::process;
 
 	fn test_paths(label: &str) -> Paths {

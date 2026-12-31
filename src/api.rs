@@ -13,6 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::sandbox::run_sandboxed;
 use crate::shell::command_names;
@@ -45,9 +46,34 @@ pub fn new(lua: Lua) -> Builder {
 	}
 }
 
+/// Opt-in flag for general shell execution (`minit.shell.run`). Process-level:
+/// one config per invocation, no threads touch it concurrently.
+static ALLOW_SHELL: AtomicBool = AtomicBool::new(false);
+
+pub fn set_allow_shell(on: bool) {
+	ALLOW_SHELL.store(on, Ordering::SeqCst);
+}
+
+pub fn allow_shell() -> bool {
+	ALLOW_SHELL.load(Ordering::SeqCst)
+}
+
 pub fn register(b: &mut Builder, paths: &Paths) -> Result<()> {
 	let lua = &b.lua;
 	let minit = lua.create_table()?;
+
+	// Close the config-code sandbox bypasses: with general shell execution
+	// off, Lua must not be able to spawn processes either.
+	if !allow_shell() {
+		let globals = lua.globals();
+		if let LuaValue::Table(os) = globals.get("os")? {
+			os.set("execute", LuaValue::Nil)?;
+			os.set("getenv", LuaValue::Nil)?; // no environment sniffing either
+		}
+		if let LuaValue::Table(io) = globals.get("io")? {
+			io.set("popen", LuaValue::Nil)?;
+		}
+	}
 
 	// ---- package declaration ------------------------------------------------
 	{
@@ -142,12 +168,23 @@ pub fn register(b: &mut Builder, paths: &Paths) -> Result<()> {
 	minit.set("fs", fs)?;
 
 	// ---- shell (sandboxed per OS: Landlock on Linux, Seatbelt on macOS) ----
+	// GENERAL shell execution is DISABLED by default: configs are code, and a
+	// config must not be able to run arbitrary commands unless the user
+	// explicitly opted in (`--allow-shell` / MINIT_ALLOW_SHELL=1). Builds that
+	// need it say so; everyone else gets the strong APIs (fs, verify, docker…).
 	let shell = lua.create_table()?;
 	{
 		let shell_paths = paths.clone();
 		shell.set(
 			"run",
 			lua.create_function(move |_, args: Table| -> LuaResult<(i32, String, String)> {
+				if !allow_shell() {
+					return Err(LuaError::external(anyhow!(
+						"minit.shell.run is disabled — general shell execution is opt-in: \
+						 run `minit build --allow-shell` (or set MINIT_ALLOW_SHELL=1) \
+						 if this config really needs it"
+					)));
+				}
 				let cmd: String = named(&args, "shell.run", "cmd")?;
 				let out = run_sandboxed(&cmd, &shell_paths).map_err(LuaError::external)?;
 				let res = (
@@ -647,5 +684,44 @@ mod tests {
 		let value = json_to_lua(&lua, &json).unwrap();
 		let back = json_from_lua(&value).unwrap();
 		assert_eq!(back, json);
+	}
+
+	#[test]
+	fn general_shell_execution_optin() {
+		let paths = test_paths();
+
+		// OFF by default: os.execute / io.popen are gone (no sandbox bypass),
+		// and minit.shell.run refuses.
+		set_allow_shell(false);
+		let mut b = new(Lua::new());
+		register(&mut b, &paths).unwrap();
+		assert!(b
+			.lua
+			.load("return os.execute == nil")
+			.eval::<bool>()
+			.unwrap());
+		assert!(b.lua.load("return io.popen == nil").eval::<bool>().unwrap());
+		let err = b
+			.lua
+			.load("minit.shell.run { cmd = 'echo hi' }")
+			.eval::<()>()
+			.unwrap_err();
+		assert!(
+			err.to_string().contains("disabled"),
+			"shell.run must refuse without opt-in: {err}"
+		);
+
+		// With the opt-in, shell execution works again.
+		set_allow_shell(true);
+		let mut b = new(Lua::new());
+		register(&mut b, &paths).unwrap();
+		let (code, out, _) = b
+			.lua
+			.load("return minit.shell.run { cmd = 'echo optin-works' }")
+			.eval::<(i32, String, String)>()
+			.unwrap();
+		assert_eq!(code, 0);
+		assert!(out.contains("optin-works"));
+		set_allow_shell(false);
 	}
 }
