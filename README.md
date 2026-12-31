@@ -39,6 +39,11 @@ minit.build{
 }
 ```
 
+> **Note:** general shell execution is **opt-in** — run
+> `minit build --allow-shell <config.lua>` (or `MINIT_ALLOW_SHELL=1`) for
+> configs that use `minit.shell.run`; without it `shell.run`, `os.execute`
+> and `io.popen` are disabled.
+
 ## Commands
 
 | command | what it does |
