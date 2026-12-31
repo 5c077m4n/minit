@@ -1,5 +1,7 @@
 //! Store management: `minit remove`, `minit search`, `minit env`.
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::{from_reader, Value as JsonValue};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::Paths;
@@ -17,34 +19,34 @@ pub fn remove(paths: &Paths, name: &str, version: Option<&str>) -> Result<()> {
 	}
 	let versions: Vec<PathBuf> = match version {
 		Some(v) => vec![pkg_dir.join(v)],
-		None => std::fs::read_dir(&pkg_dir)?
+		None => fs::read_dir(&pkg_dir)?
 			.filter_map(|e| e.ok())
 			.filter(|e| e.path().is_dir())
 			.map(|e| e.path())
 			.collect(),
 	};
-	anyhow::ensure!(!versions.is_empty(), "no versions found for {name}");
+	ensure!(!versions.is_empty(), "no versions found for {name}");
 
 	for vdir in &versions {
 		let bin_dir = vdir.join("bin");
 		let removed =
-			std::fs::remove_dir_all(vdir).with_context(|| format!("removing {}", vdir.display()));
+			fs::remove_dir_all(vdir).with_context(|| format!("removing {}", vdir.display()));
 		if removed.is_ok() {
-			if let Ok(links) = std::fs::read_dir(&paths.links) {
+			if let Ok(links) = fs::read_dir(&paths.links) {
 				for link in links.filter_map(|e| e.ok()) {
 					let path = link.path();
 					if Path::new(&path).symlink_metadata().is_err() {
 						continue;
 					}
 					// Drop the link if it pointed into the removed tree.
-					if let Ok(target) = std::fs::read_link(&path) {
+					if let Ok(target) = fs::read_link(&path) {
 						let target = if target.is_absolute() {
 							target
 						} else {
 							paths.links.join(target)
 						};
 						if target.starts_with(vdir) {
-							let _ = std::fs::remove_file(&path);
+							let _ = fs::remove_file(&path);
 						}
 					}
 				}
@@ -60,14 +62,14 @@ pub fn remove(paths: &Paths, name: &str, version: Option<&str>) -> Result<()> {
 		}
 	}
 	// Drop the (now possibly empty) package dir and any dangling links.
-	let _ = std::fs::remove_dir(&pkg_dir);
+	let _ = fs::remove_dir(&pkg_dir);
 	prune_dangling_links(&paths.links);
 	Ok(())
 }
 
 /// Removes symlinks in `~/.local/bin` whose targets no longer exist.
 pub fn prune_dangling_links(links_dir: &Path) {
-	let Ok(entries) = std::fs::read_dir(links_dir) else {
+	let Ok(entries) = fs::read_dir(links_dir) else {
 		return;
 	};
 	for entry in entries.filter_map(|e| e.ok()) {
@@ -75,12 +77,8 @@ pub fn prune_dangling_links(links_dir: &Path) {
 		let Ok(meta) = path.symlink_metadata() else {
 			continue;
 		};
-		if meta.is_symlink()
-			&& std::fs::read_link(&path)
-				.map(|t| !t.exists())
-				.unwrap_or(false)
-		{
-			let _ = std::fs::remove_file(&path);
+		if meta.is_symlink() && fs::read_link(&path).map(|t| !t.exists()).unwrap_or(false) {
+			let _ = fs::remove_file(&path);
 		}
 	}
 }
@@ -96,7 +94,7 @@ pub fn search(paths: &Paths, term: &str, from: Option<&str>) -> Result<()> {
 	if let Some(host) = from {
 		let url = format!("http://{host}/manifest.json");
 		let resp = ureq::get(&url).call().context(format!("GET {url}"))?;
-		let body: serde_json::Value = serde_json::from_reader(resp.into_reader())?;
+		let body: JsonValue = from_reader(resp.into_reader())?;
 		for pkg in body["packages"].as_array().cloned().unwrap_or_default() {
 			let name = pkg["name"].as_str().unwrap_or("");
 			if name.to_lowercase().contains(&term) {
@@ -105,12 +103,12 @@ pub fn search(paths: &Paths, term: &str, from: Option<&str>) -> Result<()> {
 			}
 		}
 	} else {
-		for name in std::fs::read_dir(&paths.store)?.filter_map(|e| e.ok()) {
+		for name in fs::read_dir(&paths.store)?.filter_map(|e| e.ok()) {
 			let n = name.file_name().into_string().unwrap_or_default();
 			if !name.path().is_dir() || !n.to_lowercase().contains(&term) {
 				continue;
 			}
-			let mut versions: Vec<String> = std::fs::read_dir(name.path())?
+			let mut versions: Vec<String> = fs::read_dir(name.path())?
 				.filter_map(|v| v.ok())
 				.filter(|v| v.path().is_dir())
 				.filter_map(|v| v.file_name().into_string().ok())
@@ -120,7 +118,7 @@ pub fn search(paths: &Paths, term: &str, from: Option<&str>) -> Result<()> {
 			found += 1;
 		}
 	}
-	anyhow::ensure!(found > 0, "no matches for `{term}`");
+	ensure!(found > 0, "no matches for `{term}`");
 	Ok(())
 }
 
@@ -134,12 +132,14 @@ pub fn env_script(paths: &Paths) {
 
 #[cfg(test)]
 mod tests {
+	use super::*;
 	use crate::Paths;
+	use std::env;
+	use std::process;
 
 	fn test_paths(label: &str) -> Paths {
-		let base =
-			std::env::temp_dir().join(format!("minit-manage-{}-{label}", std::process::id()));
-		crate::Paths {
+		let base = env::temp_dir().join(format!("minit-manage-{}-{label}", process::id()));
+		Paths {
 			cache: base.clone(),
 			store: base.join("store"),
 			links: base.join("bin"),
@@ -147,12 +147,12 @@ mod tests {
 		}
 	}
 
-	fn fake_install(paths: &crate::Paths, name: &str, version: &str, bin: &str) {
+	fn fake_install(paths: &Paths, name: &str, version: &str, bin: &str) {
 		let dir = paths.store.join(name).join(version).join("bin");
-		std::fs::create_dir_all(&dir).unwrap();
-		std::fs::write(dir.join(bin), "#!/bin/sh\necho x\n").unwrap();
-		std::fs::create_dir_all(&paths.links).unwrap();
-		std::os::unix::fs::symlink(dir.join(bin), paths.links.join(bin)).unwrap();
+		fs::create_dir_all(&dir).unwrap();
+		fs::write(dir.join(bin), "#!/bin/sh\necho x\n").unwrap();
+		fs::create_dir_all(&paths.links).unwrap();
+		symlink(dir.join(bin), paths.links.join(bin)).unwrap();
 	}
 
 	#[test]
@@ -161,7 +161,7 @@ mod tests {
 		fake_install(&paths, "hello", "2.12.2", "hello");
 		fake_install(&paths, "other", "1", "otherbin");
 		// unrelated link that shares nothing
-		std::os::unix::fs::symlink(
+		symlink(
 			paths.store.join("other/1/bin/otherbin"),
 			paths.links.join("unrelated"),
 		)
@@ -176,14 +176,14 @@ mod tests {
 		super::remove(&paths, "other", None).unwrap();
 		assert!(!paths.store.join("other").exists());
 		assert!(!paths.links.join("otherbin").exists());
-		let _ = std::fs::remove_dir_all(&paths.cache);
+		let _ = fs::remove_dir_all(&paths.cache);
 	}
 
 	#[test]
 	fn prune_dangling_links_removes_broken() {
 		let paths = test_paths("prune");
-		std::fs::create_dir_all(&paths.links).unwrap();
-		std::os::unix::fs::symlink("/nonexistent/target", paths.links.join("broken")).unwrap();
+		fs::create_dir_all(&paths.links).unwrap();
+		symlink("/nonexistent/target", paths.links.join("broken")).unwrap();
 		super::prune_dangling_links(&paths.links);
 		assert!(!paths.links.join("broken").exists());
 	}
@@ -197,6 +197,6 @@ mod tests {
 			super::search(&paths, "zzz", None).is_err(),
 			"no match errors"
 		);
-		let _ = std::fs::remove_dir_all(&paths.cache);
+		let _ = fs::remove_dir_all(&paths.cache);
 	}
 }

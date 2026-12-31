@@ -1,4 +1,8 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process;
 
 mod api;
 mod build;
@@ -11,10 +15,10 @@ mod ship;
 /// XDG paths (all user-local, never root, never a daemon).
 #[derive(Clone)]
 pub struct Paths {
-	pub cache: std::path::PathBuf,  // sources, builds, downloaded pkgs
-	pub store: std::path::PathBuf,  // installed files (binaries)
-	pub links: std::path::PathBuf,  // ~/.local/bin
-	pub config: std::path::PathBuf, // ~/.config/minit/config.lua
+	pub cache: PathBuf,  // sources, builds, downloaded pkgs
+	pub store: PathBuf,  // installed files (binaries)
+	pub links: PathBuf,  // ~/.local/bin
+	pub config: PathBuf, // ~/.config/minit/config.lua
 }
 
 impl Paths {
@@ -40,14 +44,14 @@ impl Paths {
 
 	pub fn ensure(&self) -> Result<()> {
 		for d in [&self.cache, &self.store, &self.links] {
-			std::fs::create_dir_all(d)?;
+			fs::create_dir_all(d)?;
 		}
 		Ok(())
 	}
 }
 
 fn main() -> Result<()> {
-	let args: Vec<String> = std::env::args().skip(1).collect();
+	let args: Vec<String> = env::args().skip(1).collect();
 	let paths = Paths::new()?;
 	paths.ensure()?;
 
@@ -57,12 +61,12 @@ fn main() -> Result<()> {
 				.get(1)
 				.map(String::from)
 				.unwrap_or_else(|| paths.config.display().to_string());
-			let code = std::fs::read_to_string(&cfg_path)
+			let code = fs::read_to_string(&cfg_path)
 				.with_context(|| format!("reading config {}", cfg_path))?;
 			build::run(&paths, &code)
 		}
 		Some("list") => {
-			for p in std::fs::read_dir(&paths.links)? {
+			for p in fs::read_dir(&paths.links)? {
 				let p = p?;
 				println!("{}", p.path().display());
 			}
@@ -74,7 +78,7 @@ fn main() -> Result<()> {
 			let mut peers: Vec<String> = vec![];
 			let mut foreground = false;
 			let mut stop = false;
-			let mut psk = std::env::var("MINIT_PSK").ok();
+			let mut psk = env::var("MINIT_PSK").ok();
 			let mut i = 1;
 			while i < args.len() {
 				match args[i].as_str() {
@@ -98,14 +102,14 @@ fn main() -> Result<()> {
 						stop = true;
 						i += 1;
 					}
-					other => anyhow::bail!("unexpected arg `{other}`"),
+					other => bail!("unexpected arg `{other}`"),
 				}
 			}
 			serve::serve(&paths, port, peers, foreground, stop, psk)
 		}
 		Some("pull") => {
 			let mut from = None;
-			let mut psk = std::env::var("MINIT_PSK").ok();
+			let mut psk = env::var("MINIT_PSK").ok();
 			let mut positional: Vec<String> = vec![];
 			let mut i = 1;
 			while i < args.len() {
@@ -151,7 +155,7 @@ fn main() -> Result<()> {
 						name = Some(other.to_string());
 						i += 1;
 					}
-					other => anyhow::bail!("unexpected arg `{other}`"),
+					other => bail!("unexpected arg `{other}`"),
 				}
 			}
 			manage::remove(
@@ -174,7 +178,7 @@ fn main() -> Result<()> {
 						term = Some(other.to_string());
 						i += 1;
 					}
-					other => anyhow::bail!("unexpected arg `{other}`"),
+					other => bail!("unexpected arg `{other}`"),
 				}
 			}
 			manage::search(
@@ -206,7 +210,7 @@ fn main() -> Result<()> {
 						port = Some(args[i + 1].clone());
 						i += 2;
 					}
-					other => anyhow::bail!("unexpected arg `{other}`"),
+					other => bail!("unexpected arg `{other}`"),
 				}
 			}
 			ship::install_remote(
@@ -221,7 +225,7 @@ fn main() -> Result<()> {
 			Ok(())
 		}
 		Some(other) => {
-			anyhow::bail!("unknown command `{other}` (see `minit help`)");
+			bail!("unknown command `{other}` (see `minit help`)");
 		}
 	}
 }
@@ -242,22 +246,22 @@ fn remote_run(args: &[String], paths: &Paths) -> Result<()> {
 				cfg = Some(args[i + 1].clone());
 				i += 2;
 			}
-			other => anyhow::bail!("unexpected arg `{other}`"),
+			other => bail!("unexpected arg `{other}`"),
 		}
 	}
 	let host = host.context("--host is required")?;
 	let cfg_path = cfg.unwrap_or_else(|| paths.config.display().to_string());
-	let code = std::fs::read_to_string(&cfg_path)
-		.with_context(|| format!("reading config {}", cfg_path))?;
+	let code =
+		fs::read_to_string(&cfg_path).with_context(|| format!("reading config {}", cfg_path))?;
 
-	let status = std::process::Command::new("ssh")
+	let status = process::Command::new("ssh")
         .args([
             &host,
             &format!(
                 "mkdir -p ~/.config/minit && cat > ~/.config/minit/config.lua && command -v minit >/dev/null 2>&1 && minit build || echo 'minit not installed on {host}' >&2"
             ),
         ])
-        .stdin(std::process::Stdio::piped())
+        .stdin(process::Stdio::piped())
         .spawn()
         .and_then(|mut child| {
             use std::io::Write;
@@ -265,7 +269,7 @@ fn remote_run(args: &[String], paths: &Paths) -> Result<()> {
             child.wait_with_output()
         })
         .context("running ssh")?;
-	anyhow::ensure!(status.status.success(), "remote build failed on {host}");
+	ensure!(status.status.success(), "remote build failed on {host}");
 	println!("remote build on {host} done");
 	Ok(())
 }

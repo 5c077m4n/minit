@@ -14,13 +14,17 @@
 
 #![cfg(target_os = "linux")]
 
-use std::path::Path;
+use std::env;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::result::Result as StdResult;
+use std::thread;
+use std::time::{Duration, Instant};
 
+use testcontainers::runners::SyncRunner;
 use testcontainers::{
 	core::{ExecCommand, Mount},
-	GenericImage, ImageExt,
+	Container, GenericImage, ImageExt,
 };
 
 const IMAGE: &str = "debian:trixie";
@@ -28,13 +32,13 @@ const PSK: &str = "e2e-container-psk";
 const PORT: u16 = 14414;
 
 /// The repo root, from the test's own location.
-fn repo_root() -> std::path::PathBuf {
+fn repo_root() -> PathBuf {
 	let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
 	manifest.to_path_buf()
 }
 
 /// The release binary under test; built by the e2e helper before the run.
-fn minit_bin() -> std::path::PathBuf {
+fn minit_bin() -> PathBuf {
 	let bin = repo_root().join("target/release/minit");
 	assert!(
 		bin.exists(),
@@ -47,14 +51,14 @@ fn docker_daemon_available() -> bool {
 	// `docker info` alone can lie behind wrappers; require an actual daemon
 	// endpoint: a local socket or an explicit DOCKER_HOST.
 	let socket_ok = Path::new("/var/run/docker.sock").exists();
-	let host_set = std::env::var("DOCKER_HOST").is_ok_and(|h| !h.is_empty());
+	let host_set = env::var("DOCKER_HOST").is_ok_and(|h| !h.is_empty());
 	if !socket_ok && !host_set {
 		return false;
 	}
 	let mut cmd = Command::new("docker");
 	cmd.arg("info").arg("--format").arg("ok");
 	if host_set {
-		cmd.env("DOCKER_HOST", std::env::var("DOCKER_HOST").unwrap());
+		cmd.env("DOCKER_HOST", env::var("DOCKER_HOST").unwrap());
 	}
 	let out = cmd
 		.output()
@@ -63,11 +67,11 @@ fn docker_daemon_available() -> bool {
 }
 
 fn wait_container_exec(
-	container: &testcontainers::Container<GenericImage>,
+	container: &Container<GenericImage>,
 	cmd: &[&str],
 	timeout: Duration,
-) -> std::result::Result<(), String> {
-	let deadline = std::time::Instant::now() + timeout;
+) -> StdResult<(), String> {
+	let deadline = Instant::now() + timeout;
 	loop {
 		let exec = container
 			.exec(ExecCommand::new(cmd.to_vec()))
@@ -78,10 +82,10 @@ fn wait_container_exec(
 			Ok(None) => {} // still running — poll again
 			Err(e) => return Err(format!("exec {cmd:?} exit code: {e}")),
 		}
-		if std::time::Instant::now() > deadline {
+		if Instant::now() > deadline {
 			return Err(format!("exec {cmd:?} timed out after {timeout:?}"));
 		}
-		std::thread::sleep(Duration::from_millis(300));
+		thread::sleep(Duration::from_millis(300));
 	}
 }
 
@@ -108,8 +112,7 @@ fn e2e_inside_container() {
 		));
 	// No --network restriction here (the build needs to fetch sources), and
 	// no published ports: serve/pull happen inside the guest.
-	let container =
-		testcontainers::runners::SyncRunner::start(request).expect("starting e2e container");
+	let container = SyncRunner::start(request).expect("starting e2e container");
 
 	// 0. toolchain for the from-source build (real e2e: gcc, make)
 	wait_container_exec(

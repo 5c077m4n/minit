@@ -6,11 +6,12 @@
 //! one SSH connection, one payload file. It is hashed locally, sent with its
 //! sha256, and the remote shell verifies the hash BEFORE extracting or
 //! linking anything (the established minit rule).
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
+use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::Paths;
 
@@ -28,7 +29,7 @@ pub fn install_remote(
 ) -> Result<()> {
 	// Collect the packages to send: name/version pairs.
 	let mut packages: Vec<(String, String)> = vec![];
-	for name in std::fs::read_dir(&paths.store)? {
+	for name in fs::read_dir(&paths.store)? {
 		let name = name?;
 		if !name.metadata()?.is_dir() {
 			continue;
@@ -37,7 +38,7 @@ pub fn install_remote(
 		if only.is_some_and(|o| o != n.as_str()) {
 			continue;
 		}
-		for ver in std::fs::read_dir(name.path())? {
+		for ver in fs::read_dir(name.path())? {
 			let ver = ver?;
 			if !ver.metadata()?.is_dir() {
 				continue;
@@ -45,7 +46,7 @@ pub fn install_remote(
 			packages.push((n.clone(), ver.file_name().into_string().unwrap_or_default()));
 		}
 	}
-	anyhow::ensure!(
+	ensure!(
 		!packages.is_empty(),
 		"nothing to install — build packages locally first"
 	);
@@ -72,9 +73,9 @@ pub fn install_remote(
 	}
 	ssh.arg(host)
 		.arg("bash -s")
-		.stdin(std::process::Stdio::piped())
-		.stdout(std::process::Stdio::piped())
-		.stderr(std::process::Stdio::piped());
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped());
 	let mut child = ssh
 		.spawn()
 		.context(format!("spawning ssh to {host} (is your key set up?)"))?;
@@ -94,7 +95,7 @@ pub fn install_remote(
 	}
 	let stdout = String::from_utf8_lossy(&out.stdout);
 	// The remote confirms each step; a failed hash check aborts there.
-	anyhow::ensure!(
+	ensure!(
 		!stdout.contains("SHA-MISMATCH"),
 		"remote sha256 verification failed — install aborted"
 	);
@@ -112,7 +113,7 @@ fn remote_script(packages: &[(String, String)], want: &str) -> Result<String> {
 	// interpolated, so reject anything that could break quoting.
 	for (n, v) in packages {
 		for s in [n, v] {
-			anyhow::ensure!(
+			ensure!(
 				!s.contains('\'') && !s.contains('"') && !s.contains('$'),
 				"package name/version with quotes is not shippable: {s}"
 			);

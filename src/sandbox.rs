@@ -14,14 +14,26 @@
 //!
 //! macOS: Seatbelt profile via `sandbox-exec -p`, same shape.
 use anyhow::{bail, Context, Result};
-use std::process::{Command, Output};
+use std::env;
+use std::fs;
+use std::io::Read;
+use std::os::unix::process::ExitStatusExt;
+use std::path::PathBuf;
+use std::process::{Command, ExitStatus, Output};
+use std::thread;
+use std::time::Duration;
 
 use crate::Paths;
 
+#[cfg(target_os = "macos")]
+use anyhow::ensure;
+#[cfg(target_os = "macos")]
+use std::iter::once;
+
 /// Every directory a build is allowed to write to.
-fn writable_dirs(paths: &Paths) -> Vec<std::path::PathBuf> {
+fn writable_dirs(paths: &Paths) -> Vec<PathBuf> {
 	let tmp = paths.cache.join("tmp");
-	let _ = std::fs::create_dir_all(&tmp);
+	let _ = fs::create_dir_all(&tmp);
 	vec![paths.cache.clone(), paths.store.clone(), tmp]
 }
 
@@ -48,10 +60,10 @@ pub fn run_sandboxed(cmd: &str, paths: &Paths) -> Result<Output> {
 /// Seatbelt: deny everything, allow exec+read on the whole system, write only
 /// in our dirs. Network is denied by (deny default).
 #[cfg(target_os = "macos")]
-fn run_seatbelt(cmd: &str, paths: &Paths, dirs: &[std::path::PathBuf]) -> Result<Output> {
+fn run_seatbelt(cmd: &str, paths: &Paths, dirs: &[PathBuf]) -> Result<Output> {
 	for p in dirs {
 		let s = p.display().to_string();
-		anyhow::ensure!(
+		ensure!(
 			!s.contains('"'),
 			"path with quotes cannot be sandboxed: {s}"
 		);
@@ -59,8 +71,8 @@ fn run_seatbelt(cmd: &str, paths: &Paths, dirs: &[std::path::PathBuf]) -> Result
 	let writes: Vec<String> = dirs
 		.iter()
 		.map(|d| format!(r#"(subpath "{}")"#, d.display()))
-		.chain(std::iter::once(r#"(subpath "/private/tmp")"#.to_string()))
-		.chain(std::iter::once(r#"(literal "/dev/null")"#.to_string()))
+		.chain(once(r#"(subpath "/private/tmp")"#.to_string()))
+		.chain(once(r#"(literal "/dev/null")"#.to_string()))
 		.collect();
 	let profile = format!(
 		r#"(version 1)
@@ -84,7 +96,7 @@ fn run_seatbelt(cmd: &str, paths: &Paths, dirs: &[std::path::PathBuf]) -> Result
 /// there. Landlock is thread-local: children forked from this thread inherit
 /// it, and the thread ends with the command, so nothing else is affected.
 #[cfg(not(target_os = "macos"))]
-fn run_linux_sandbox(cmd: &str, paths: &Paths, dirs: &[std::path::PathBuf]) -> Result<Output> {
+fn run_linux_sandbox(cmd: &str, paths: &Paths, dirs: &[PathBuf]) -> Result<Output> {
 	use landlock::{Access, AccessFs, AccessNet, Ruleset, RulesetAttr, RulesetCreatedAttr};
 
 	// Request the newest access sets; with the default best-effort compat
@@ -124,13 +136,14 @@ fn run_linux_sandbox(cmd: &str, paths: &Paths, dirs: &[std::path::PathBuf]) -> R
 /// Container fallback: run `sh -c` inside an ephemeral OCI container with the
 /// build dirs bind-mounted at their real host paths (so the build_dir/prefix
 /// paths the Lua callback received stay valid) and networking disabled.
-fn run_in_container(cmd: &str, paths: &Paths, dirs: &[std::path::PathBuf]) -> Result<Output> {
+fn run_in_container(cmd: &str, paths: &Paths, dirs: &[PathBuf]) -> Result<Output> {
 	use testcontainers::{
 		core::{ExecCommand, ImageExt, Mount, WaitFor},
+		runners::SyncRunner,
 		GenericImage,
 	};
 
-	let image_spec = std::env::var("MINIT_BUILD_IMAGE").unwrap_or_else(|_| "alpine:latest".into());
+	let image_spec = env::var("MINIT_BUILD_IMAGE").unwrap_or_else(|_| "alpine:latest".into());
 	let (repo, tag) = match image_spec.rsplit_once(':') {
 		Some((r, t)) if !t.is_empty() => (r.to_string(), t.to_string()),
 		_ => (image_spec.clone(), "latest".to_string()),
@@ -140,7 +153,7 @@ fn run_in_container(cmd: &str, paths: &Paths, dirs: &[std::path::PathBuf]) -> Re
 	let base = GenericImage::new(repo, tag)
 		.with_entrypoint("sleep")
 		.with_wait_for(WaitFor::Duration {
-			length: std::time::Duration::ZERO,
+			length: Duration::ZERO,
 		});
 	let mut request = base
 		.with_cmd(vec!["infinity"])
@@ -153,7 +166,7 @@ fn run_in_container(cmd: &str, paths: &Paths, dirs: &[std::path::PathBuf]) -> Re
 		));
 	}
 
-	let client = testcontainers::runners::SyncRunner::start(request)?;
+	let client = SyncRunner::start(request)?;
 	// `request.start()` returns the container; exec into it.
 	let container = client;
 	let mut exec = container
@@ -166,7 +179,6 @@ fn run_in_container(cmd: &str, paths: &Paths, dirs: &[std::path::PathBuf]) -> Re
 	let mut stdout = Vec::new();
 	let mut stderr = Vec::new();
 	{
-		use std::io::Read;
 		exec.stdout()
 			.read_to_end(&mut stdout)
 			.context("reading container stdout")?;
@@ -177,7 +189,7 @@ fn run_in_container(cmd: &str, paths: &Paths, dirs: &[std::path::PathBuf]) -> Re
 	let code = loop {
 		match exec.exit_code() {
 			Ok(Some(code)) => break code as i32,
-			Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
+			Ok(None) => thread::sleep(Duration::from_millis(200)),
 			Err(e) => bail!("container exec failed: {e}"),
 		}
 	};
@@ -190,7 +202,6 @@ fn run_in_container(cmd: &str, paths: &Paths, dirs: &[std::path::PathBuf]) -> Re
 }
 
 #[cfg(not(target_os = "macos"))]
-fn exit_status_from_code(code: i32) -> std::process::ExitStatus {
-	use std::os::unix::process::ExitStatusExt;
-	std::process::ExitStatus::from_raw(code)
+fn exit_status_from_code(code: i32) -> ExitStatus {
+	ExitStatus::from_raw(code)
 }

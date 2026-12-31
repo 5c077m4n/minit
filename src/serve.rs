@@ -2,7 +2,7 @@
 //! fetch already-built packages out of the local store. Every transfer —
 //! incoming and outgoing — is sha256-verified before anything else happens
 //! with the bytes.
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use chacha20poly1305::{
 	aead::{Aead, KeyInit},
 	ChaCha20Poly1305, Nonce,
@@ -10,17 +10,25 @@ use chacha20poly1305::{
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use rand::RngCore;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{from_slice, to_vec};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::env;
+use std::fs;
+use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use crate::Paths;
 
 pub const DEFAULT_PORT: u16 = 4414;
 
-#[derive(Serialize, Clone, serde::Deserialize)]
+#[derive(Serialize, Clone, Deserialize)]
 pub struct Entry {
 	pub name: String,
 	pub version: String,
@@ -34,7 +42,7 @@ pub struct Entry {
 	pub encrypted: bool,
 }
 
-#[derive(Serialize, Clone, serde::Deserialize)]
+#[derive(Serialize, Clone, Deserialize)]
 pub struct Manifest {
 	pub packages: Vec<Entry>,
 }
@@ -42,7 +50,7 @@ pub struct Manifest {
 // ---------------------------------------------------------------- serve ----
 
 /// `minit keygen [--force]`: create the daemon's Ed25519 signing key.
-pub fn keygen(paths: &crate::Paths, force: bool) -> Result<()> {
+pub fn keygen(paths: &Paths, force: bool) -> Result<()> {
 	let cfg = paths
 		.config
 		.parent()
@@ -58,12 +66,11 @@ pub fn keygen(paths: &crate::Paths, force: bool) -> Result<()> {
 	let mut seed = [0u8; 32];
 	rand::rngs::OsRng.fill_bytes(&mut seed);
 	let sk = SigningKey::from_bytes(&seed);
-	std::fs::create_dir_all(cfg)?;
-	std::fs::write(&key_path, hex::encode(sk.to_bytes()))?;
-	use std::os::unix::fs::PermissionsExt;
-	std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+	fs::create_dir_all(cfg)?;
+	fs::write(&key_path, hex::encode(sk.to_bytes()))?;
+	fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
 	let vk = VerifyingKey::from(&sk);
-	std::fs::write(&pub_path, hex::encode(vk.to_bytes()))?;
+	fs::write(&pub_path, hex::encode(vk.to_bytes()))?;
 	println!(
 		"minit: keypair written to {} (public key {})",
 		key_path.display(),
@@ -72,9 +79,9 @@ pub fn keygen(paths: &crate::Paths, force: bool) -> Result<()> {
 	Ok(())
 }
 
-fn load_signing_key(paths: &crate::Paths) -> Option<SigningKey> {
+fn load_signing_key(paths: &Paths) -> Option<SigningKey> {
 	let key_path = paths.config.parent()?.join("minit.key");
-	let hex_key = std::fs::read_to_string(&key_path).ok()?;
+	let hex_key = fs::read_to_string(&key_path).ok()?;
 	let mut seed = [0u8; 32];
 	hex::decode_to_slice(hex_key.trim(), &mut seed).ok()?;
 	Some(SigningKey::from_bytes(&seed))
@@ -89,7 +96,7 @@ pub fn load_trusted_key(explicit: Option<&str>) -> Result<Option<VerifyingKey>> 
 				return Ok(None);
 			};
 			let p = home.join(".config/minit/trusted.pub");
-			match std::fs::read_to_string(&p) {
+			match fs::read_to_string(&p) {
 				Ok(s) => s,
 				Err(_) => return Ok(None),
 			}
@@ -105,7 +112,7 @@ pub fn load_trusted_key(explicit: Option<&str>) -> Result<Option<VerifyingKey>> 
 
 /// Detach into a daemon unless `--foreground`; `--stop` kills it.
 pub fn serve(
-	paths: &crate::Paths,
+	paths: &Paths,
 	port: u16,
 	peers: Vec<String>,
 	is_foreground: bool,
@@ -119,12 +126,12 @@ pub fn serve(
 		return foreground(paths, port, peers, load_signing_key(paths), psk);
 	}
 	let pidfile = paths.cache.join("minit.pid");
-	if let Ok(pid) = std::fs::read_to_string(&pidfile) {
+	if let Ok(pid) = fs::read_to_string(&pidfile) {
 		if Path::new(&format!("/proc/{pid}")).exists() {
 			bail!("minit is already serving (pid {})", pid.trim());
 		}
 	}
-	let exe = std::env::current_exe()?;
+	let exe = env::current_exe()?;
 	let mut args = vec![
 		"serve".to_string(),
 		"--foreground".to_string(),
@@ -141,35 +148,35 @@ pub fn serve(
 	}
 	let child = Command::new(exe)
 		.args(&args)
-		.stdin(std::process::Stdio::null())
-		.stdout(std::process::Stdio::null())
-		.stderr(std::process::Stdio::null())
+		.stdin(Stdio::null())
+		.stdout(Stdio::null())
+		.stderr(Stdio::null())
 		.spawn()
 		.context("spawning daemon")?;
-	std::fs::write(&pidfile, child.id().to_string())?;
+	fs::write(&pidfile, child.id().to_string())?;
 	println!("minit: serving on port {port} (pid {})", child.id());
 	Ok(())
 }
 
-fn stop_daemon(paths: &crate::Paths) -> Result<()> {
+fn stop_daemon(paths: &Paths) -> Result<()> {
 	let pidfile = paths.cache.join("minit.pid");
-	let pid = std::fs::read_to_string(&pidfile)
-		.with_context(|| format!("reading {}", pidfile.display()))?;
+	let pid =
+		fs::read_to_string(&pidfile).with_context(|| format!("reading {}", pidfile.display()))?;
 	let pid: i32 = pid.trim().parse().context("parsing pid")?;
 	// nix doesn't exist portably; /proc on Linux
 	let sigterm = 15i32;
-	let r = std::process::Command::new("kill")
+	let r = Command::new("kill")
 		.arg(format!("-{sigterm}"))
 		.arg(pid.to_string())
 		.status()?;
-	anyhow::ensure!(r.success(), "kill returned failure");
-	let _ = std::fs::remove_file(&pidfile);
+	ensure!(r.success(), "kill returned failure");
+	let _ = fs::remove_file(&pidfile);
 	println!("minit: stopped daemon (pid {pid})");
 	Ok(())
 }
 
 fn foreground(
-	paths: &crate::Paths,
+	paths: &Paths,
 	port: u16,
 	peers: Vec<String>,
 	sign_key: Option<SigningKey>,
@@ -189,13 +196,13 @@ fn foreground(
 		let paths = paths.clone();
 		let trusted = load_trusted_key(None)?;
 		let psk = psk.clone();
-		std::thread::spawn(move || loop {
+		thread::spawn(move || loop {
 			for peer in &peers {
 				if let Err(e) = sync_from(&paths, peer, trusted.as_ref(), psk.as_deref()) {
 					eprintln!("minit: peer sync from {peer} failed: {e}");
 				}
 			}
-			std::thread::sleep(std::time::Duration::from_secs(60));
+			thread::sleep(Duration::from_secs(60));
 		});
 	}
 
@@ -204,7 +211,7 @@ fn foreground(
 		let paths = paths.clone();
 		let sign_key = sign_key.clone();
 		let psk = psk.clone();
-		std::thread::spawn(move || {
+		thread::spawn(move || {
 			if let Err(e) = handle(stream, &paths, &sign_key.0, psk.as_deref()) {
 				eprintln!("minit: {e}");
 			}
@@ -218,13 +225,13 @@ struct ArcOption(Option<Arc<SigningKey>>);
 
 /// Pull anything a peer has that we don't (each pull is sha256-verified first).
 fn sync_from(
-	paths: &crate::Paths,
+	paths: &Paths,
 	peer: &str,
 	trusted: Option<&VerifyingKey>,
 	psk: Option<&str>,
 ) -> Result<()> {
 	let body = http_get(&format!("http://{peer}/manifest.json"), &[])?.0;
-	let manifest: Manifest = serde_json::from_slice(&body)?;
+	let manifest: Manifest = from_slice(&body)?;
 	for e in manifest.packages {
 		if !paths.store.join(&e.name).join(&e.version).is_dir() {
 			pull(paths, peer, &e.name, Some(&e.version), trusted, psk)?;
@@ -236,7 +243,7 @@ fn sync_from(
 /// Handles one request: only two routes, manifest and package fetch.
 fn handle(
 	mut stream: TcpStream,
-	paths: &crate::Paths,
+	paths: &Paths,
 	sign_key: &Option<Arc<SigningKey>>,
 	psk: Option<&str>,
 ) -> Result<()> {
@@ -263,7 +270,7 @@ fn handle(
 }
 
 fn manifest(
-	paths: &crate::Paths,
+	paths: &Paths,
 	sign_key: &Option<Arc<SigningKey>>,
 	psk: Option<&str>,
 ) -> Result<(u16, &'static str, Vec<u8>)> {
@@ -271,24 +278,24 @@ fn manifest(
 	for e in store_entries(paths, sign_key, psk)? {
 		packages.push(e);
 	}
-	let body = serde_json::to_vec(&Manifest { packages })?;
+	let body = to_vec(&Manifest { packages })?;
 	Ok((200, "application/json", body))
 }
 
 /// Every package in the local store.
 fn store_entries(
-	paths: &crate::Paths,
+	paths: &Paths,
 	sign_key: &Option<Arc<SigningKey>>,
 	psk: Option<&str>,
 ) -> Result<Vec<Entry>> {
 	let mut out = vec![];
-	for name in std::fs::read_dir(&paths.store)? {
+	for name in fs::read_dir(&paths.store)? {
 		let name = name?;
 		if !name.metadata()?.is_dir() {
 			continue;
 		}
 		let n = name.file_name().into_string().unwrap_or_default();
-		for ver in std::fs::read_dir(name.path())? {
+		for ver in fs::read_dir(name.path())? {
 			let ver = ver?;
 			if !ver.metadata()?.is_dir() {
 				continue;
@@ -313,27 +320,19 @@ fn store_entries(
 }
 
 /// Tarball of an installed package, built in memory, hashed before sending.
-pub(crate) fn package_tar(
-	paths: &crate::Paths,
-	name: &str,
-	version: &str,
-) -> Result<(Vec<u8>, String)> {
+pub(crate) fn package_tar(paths: &Paths, name: &str, version: &str) -> Result<(Vec<u8>, String)> {
 	let dir = paths.store.join(name).join(version);
-	anyhow::ensure!(dir.is_dir(), "package {name}/{version} not in store");
+	ensure!(dir.is_dir(), "package {name}/{version} not in store");
 	let mut tar = tar::Builder::new(Vec::new());
 	tar.append_dir_all(".", &dir)?;
 	tar.finish()?;
 	let raw: Vec<u8> = tar.into_inner()?;
 	let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-	std::io::copy(&mut &raw[..], &mut gz)?;
+	io::copy(&mut &raw[..], &mut gz)?;
 	Ok((gz.finish()?, format!("{name}/{version}")))
 }
 
-fn serve_pkg(
-	paths: &crate::Paths,
-	path: &str,
-	psk: Option<&str>,
-) -> Result<(u16, &'static str, Vec<u8>)> {
+fn serve_pkg(paths: &Paths, path: &str, psk: Option<&str>) -> Result<(u16, &'static str, Vec<u8>)> {
 	let rest = path.trim_start_matches("/pkg/");
 	let (name, version) = match rest.split_once('/') {
 		Some(x) => x,
@@ -367,7 +366,7 @@ fn write_response(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -
 /// touches the bytes: Ed25519 signature over the digest (if the entry is
 /// signed — a trusted key MUST be available), then the sha256 comparison.
 pub fn pull(
-	paths: &crate::Paths,
+	paths: &Paths,
 	from: &str,
 	name: &str,
 	version: Option<&str>,
@@ -376,7 +375,7 @@ pub fn pull(
 ) -> Result<()> {
 	let url = format!("http://{from}/manifest.json");
 	let body = http_get(&url, &[])?.0;
-	let manifest: Manifest = serde_json::from_slice(&body)?;
+	let manifest: Manifest = from_slice(&body)?;
 	let entry = manifest
 		.packages
 		.iter()
@@ -424,7 +423,7 @@ pub fn pull(
 		(None, _) => println!("minit: warning: {name}/{v} is UNSIGNED; hash-only verification"),
 	}
 
-	anyhow::ensure!(
+	ensure!(
 		got == want && hdr_sha.as_deref().is_none_or(|s| s == want),
 		"sha256 mismatch pulling {name}/{v}: manifest {want}, body {got}"
 	);
@@ -434,7 +433,7 @@ pub fn pull(
 		println!("minit: {name}/{v} already installed");
 		return Ok(());
 	}
-	std::fs::create_dir_all(&dir)?;
+	fs::create_dir_all(&dir)?;
 	let gz = flate2::read::GzDecoder::new(&bytes[..]);
 	tar::Archive::new(gz).unpack(&dir)?;
 	install_links(paths, name, &v)?;
@@ -443,23 +442,22 @@ pub fn pull(
 }
 
 /// Link whatever is executable under prefix/bin into ~/.local/bin.
-fn install_links(paths: &crate::Paths, name: &str, version: &str) -> Result<()> {
+fn install_links(paths: &Paths, name: &str, version: &str) -> Result<()> {
 	let bin = paths.store.join(name).join(version).join("bin");
 	let mut linked = 0;
-	if let Ok(rd) = std::fs::read_dir(&bin) {
+	if let Ok(rd) = fs::read_dir(&bin) {
 		for e in rd {
 			let e = e?;
-			use std::os::unix::fs::PermissionsExt;
 			if e.metadata()?.permissions().mode() & 0o111 != 0 {
 				let f = e.file_name().to_string_lossy().into_owned();
 				let dst = paths.links.join(&f);
-				let _ = std::fs::remove_file(&dst);
-				std::os::unix::fs::symlink(bin.join(&f), &dst)?;
+				let _ = fs::remove_file(&dst);
+				symlink(bin.join(&f), &dst)?;
 				linked += 1;
 			}
 		}
 	}
-	anyhow::ensure!(linked > 0, "no binaries found in pulled package {name}");
+	ensure!(linked > 0, "no binaries found in pulled package {name}");
 	Ok(())
 }
 
@@ -470,7 +468,7 @@ fn http_get(url: &str, headers: &[&str]) -> Result<(Vec<u8>, Option<String>)> {
 		.header(headers.first().unwrap_or(&""))
 		.map(String::from);
 	let mut body = vec![];
-	std::io::copy(&mut resp.into_reader(), &mut body)?;
+	io::copy(&mut resp.into_reader(), &mut body)?;
 	Ok((body, sha))
 }
 
@@ -496,7 +494,7 @@ fn seal(psk: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
 	rand::rngs::OsRng.fill_bytes(&mut nonce);
 	let ct = aead
 		.encrypt(Nonce::from_slice(&nonce), plaintext)
-		.map_err(|_| anyhow::anyhow!("encryption failed"))?;
+		.map_err(|_| anyhow!("encryption failed"))?;
 	let mut out = ENC_MAGIC.to_vec();
 	out.extend_from_slice(&salt);
 	out.extend_from_slice(&nonce);
@@ -505,12 +503,12 @@ fn seal(psk: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn open(psk: &str, blob: &[u8]) -> Result<Vec<u8>> {
-	anyhow::ensure!(blob.len() > 9 + 16 + 12 + 16, "encrypted blob is truncated");
-	anyhow::ensure!(&blob[..9] == ENC_MAGIC, "not an encrypted minit payload");
+	ensure!(blob.len() > 9 + 16 + 12 + 16, "encrypted blob is truncated");
+	ensure!(&blob[..9] == ENC_MAGIC, "not an encrypted minit payload");
 	let salt = &blob[9..25];
 	let nonce = &blob[25..37];
 	let key = derive_key(psk, salt);
 	let aead = ChaCha20Poly1305::new((&key).into());
 	aead.decrypt(Nonce::from_slice(nonce), &blob[37..])
-		.map_err(|_| anyhow::anyhow!("decryption failed (wrong psk or corrupted transfer)"))
+		.map_err(|_| anyhow!("decryption failed (wrong psk or corrupted transfer)"))
 }
