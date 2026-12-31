@@ -1,11 +1,23 @@
 //! The Lua API exposed to configs, via mlua.
-use anyhow::{Context, Result};
-use mlua::{Lua, Table, Value};
+use anyhow::{anyhow, ensure, Context, Result};
+use mlua::{
+	Error as LuaError, FromLua, Function as LuaFunction, Lua, Result as LuaResult, Table,
+	Value as LuaValue,
+};
+use serde_json::{from_str, to_string_pretty, Map as JsonMap, Value as JsonValue};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::path::Path;
-use std::process::Command;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::sandbox::run_sandboxed;
+use crate::shell::command_names;
+use crate::Paths;
 
 /// A package the config asked for.
 #[derive(Debug, Clone)]
@@ -15,7 +27,7 @@ pub struct BuildSpec {
 	pub source: String,
 	pub sha256: String,
 	/// Lua callback(build_dir, prefix) that builds from source.
-	pub lua_build: mlua::Function,
+	pub lua_build: LuaFunction,
 	/// Explicit binaries to link (optional: found in prefix/bin otherwise).
 	pub bins: Vec<String>,
 }
@@ -36,17 +48,17 @@ pub fn new(lua: Lua) -> Builder {
 
 /// Opt-in flag for general shell execution (`minit.shell.run`). Process-level:
 /// one config per invocation, no threads touch it concurrently.
-static ALLOW_SHELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ALLOW_SHELL: AtomicBool = AtomicBool::new(false);
 
 pub fn set_allow_shell(on: bool) {
-	ALLOW_SHELL.store(on, std::sync::atomic::Ordering::SeqCst);
+	ALLOW_SHELL.store(on, Ordering::SeqCst);
 }
 
 pub fn allow_shell() -> bool {
-	ALLOW_SHELL.load(std::sync::atomic::Ordering::SeqCst)
+	ALLOW_SHELL.load(Ordering::SeqCst)
 }
 
-pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
+pub fn register(b: &mut Builder, paths: &Paths) -> Result<()> {
 	let lua = &b.lua;
 	let minit = lua.create_table()?;
 
@@ -54,12 +66,12 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 	// off, Lua must not be able to spawn processes either.
 	if !allow_shell() {
 		let globals = lua.globals();
-		if let Value::Table(os) = globals.get("os")? {
-			os.set("execute", Value::Nil)?;
-			os.set("getenv", Value::Nil)?; // no environment sniffing either
+		if let LuaValue::Table(os) = globals.get("os")? {
+			os.set("execute", LuaValue::Nil)?;
+			os.set("getenv", LuaValue::Nil)?; // no environment sniffing either
 		}
-		if let Value::Table(io) = globals.get("io")? {
-			io.set("popen", Value::Nil)?;
+		if let LuaValue::Table(io) = globals.get("io")? {
+			io.set("popen", LuaValue::Nil)?;
 		}
 	}
 
@@ -67,28 +79,28 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 	{
 		let specs = Rc::clone(&b.specs);
 		let build_fn = lua.create_function(move |_, args: Table| {
-			let missing = |e: mlua::Error, f: &str| {
-				mlua::Error::RuntimeError(format!("minit.build: missing `{f}` ({e})"))
+			let missing = |e: LuaError, f: &str| {
+				LuaError::RuntimeError(format!("minit.build: missing `{f}` ({e})"))
 			};
 			let name: String = args.get("name").map_err(|e| missing(e, "name"))?;
 			let version: String = args.get("version").unwrap_or_else(|_| "latest".into());
 			let source: String = args.get("source").map_err(|e| missing(e, "source"))?;
 			let sha256: String = args.get("sha256").map_err(|e| missing(e, "sha256"))?;
 			let bins: Vec<String> = match args.get("bins")? {
-				Value::Nil => vec![],
-				Value::Table(t) => t
+				LuaValue::Nil => vec![],
+				LuaValue::Table(t) => t
 					.sequence_values::<String>()
-					.collect::<std::result::Result<Vec<_>, _>>()?,
+					.collect::<LuaResult<Vec<_>>>()?,
 				_ => {
-					return Err(mlua::Error::RuntimeError(
+					return Err(LuaError::RuntimeError(
 						"bins must be a list of strings".into(),
 					))
 				}
 			};
-			let build: mlua::Function = match args.get("build")? {
-				Value::Function(f) => f,
+			let build: LuaFunction = match args.get("build")? {
+				LuaValue::Function(f) => f,
 				_ => {
-					return Err(mlua::Error::RuntimeError(
+					return Err(LuaError::RuntimeError(
 						"minit.build: missing `build` callback".into(),
 					))
 				}
@@ -112,47 +124,45 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 	let fs = lua.create_table()?;
 	fs.set(
 		"read",
-		lua.create_function(|_, args: Table| -> mlua::Result<String> {
+		lua.create_function(|_, args: Table| -> LuaResult<String> {
 			let path: String = named(&args, "read", "path")?;
-			std::fs::read_to_string(&path).map_err(mlua::Error::external)
+			fs::read_to_string(&path).map_err(LuaError::external)
 		})?,
 	)?;
 	fs.set(
 		"write",
-		lua.create_function(|_, args: Table| -> mlua::Result<()> {
+		lua.create_function(|_, args: Table| -> LuaResult<()> {
 			let path: String = named(&args, "write", "path")?;
 			let contents: String = named(&args, "write", "contents")?;
-			std::fs::write(&path, contents).map_err(mlua::Error::external)
+			fs::write(&path, contents).map_err(LuaError::external)
 		})?,
 	)?;
 	fs.set(
 		"exists",
-		lua.create_function(|_, args: Table| -> mlua::Result<bool> {
+		lua.create_function(|_, args: Table| -> LuaResult<bool> {
 			let path: String = named(&args, "exists", "path")?;
 			Ok(Path::new(&path).exists())
 		})?,
 	)?;
 	fs.set(
 		"mkdir",
-		lua.create_function(|_, args: Table| -> mlua::Result<()> {
+		lua.create_function(|_, args: Table| -> LuaResult<()> {
 			let path: String = named(&args, "mkdir", "path")?;
 			let recursive: bool = named_or(&args, "mkdir", "recursive", true)?;
 			let r = if recursive {
-				std::fs::create_dir_all(&path)
+				fs::create_dir_all(&path)
 			} else {
-				std::fs::create_dir(&path)
+				fs::create_dir(&path)
 			};
-			r.map_err(mlua::Error::external)
+			r.map_err(LuaError::external)
 		})?,
 	)?;
 	fs.set(
 		"copy",
-		lua.create_function(|_, args: Table| -> mlua::Result<()> {
+		lua.create_function(|_, args: Table| -> LuaResult<()> {
 			let from: String = named(&args, "copy", "from")?;
 			let to: String = named(&args, "copy", "to")?;
-			std::fs::copy(&from, &to)
-				.map(|_| ())
-				.map_err(mlua::Error::external)
+			fs::copy(&from, &to).map(|_| ()).map_err(LuaError::external)
 		})?,
 	)?;
 	minit.set("fs", fs)?;
@@ -167,42 +177,39 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 		let shell_paths = paths.clone();
 		shell.set(
 			"run",
-			lua.create_function(
-				move |_, args: Table| -> mlua::Result<(i32, String, String)> {
-					if !allow_shell() {
-						return Err(mlua::Error::external(anyhow::anyhow!(
-							"minit.shell.run is disabled — general shell execution is opt-in: \
-							 run `minit build --allow-shell` (or set MINIT_ALLOW_SHELL=1) \
-							 if this config really needs it"
-						)));
-					}
-					let cmd: String = named(&args, "shell.run", "cmd")?;
-					let out = crate::sandbox::run_sandboxed(&cmd, &shell_paths)
-						.map_err(mlua::Error::external)?;
-					let res = (
-						out.status.code().unwrap_or(1),
-						String::from_utf8_lossy(&out.stdout).into_owned(),
-						String::from_utf8_lossy(&out.stderr).into_owned(),
-					);
-					if !res.1.trim().is_empty() {
-						println!("{}", res.1);
-					}
-					if res.0 != 0 {
-						let (code, _, ref errout) = res;
-						return Err(mlua::Error::external(anyhow::anyhow!(
-							"command failed ({code}): {cmd}\n--- stderr ---\n{errout}"
-						)));
-					}
-					Ok(res)
-				},
-			)?,
+			lua.create_function(move |_, args: Table| -> LuaResult<(i32, String, String)> {
+				if !allow_shell() {
+					return Err(LuaError::external(anyhow!(
+						"minit.shell.run is disabled — general shell execution is opt-in: \
+						 run `minit build --allow-shell` (or set MINIT_ALLOW_SHELL=1) \
+						 if this config really needs it"
+					)));
+				}
+				let cmd: String = named(&args, "shell.run", "cmd")?;
+				let out = run_sandboxed(&cmd, &shell_paths).map_err(LuaError::external)?;
+				let res = (
+					out.status.code().unwrap_or(1),
+					String::from_utf8_lossy(&out.stdout).into_owned(),
+					String::from_utf8_lossy(&out.stderr).into_owned(),
+				);
+				if !res.1.trim().is_empty() {
+					println!("{}", res.1);
+				}
+				if res.0 != 0 {
+					let (code, _, ref errout) = res;
+					return Err(LuaError::external(anyhow!(
+						"command failed ({code}): {cmd}\n--- stderr ---\n{errout}"
+					)));
+				}
+				Ok(res)
+			})?,
 		)?;
 	}
 	shell.set(
 		"needs",
-		lua.create_function(|_, args: Table| -> mlua::Result<Vec<String>> {
+		lua.create_function(|_, args: Table| -> LuaResult<Vec<String>> {
 			let script: String = named(&args, "shell.needs", "script")?;
-			Ok(crate::shell::command_names(&script))
+			Ok(command_names(&script))
 		})?,
 	)?;
 	minit.set("shell", shell)?;
@@ -212,46 +219,44 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 	{
 		docker.set(
 			"run",
-			lua.create_function(
-				move |_, args: Table| -> mlua::Result<(i32, String, String)> {
-					let image: String = named(&args, "docker.run", "image")?;
-					let cmd: Option<String> = args.get("cmd").ok();
-					let argv: Option<Vec<String>> = args.get("args").ok();
-					let volumes: Option<Vec<String>> = args.get("volumes").ok();
-					let env: Option<Vec<String>> = args.get("env").ok();
-					let workdir: Option<String> = args.get("workdir").ok();
-					let remove: bool = args.get("remove").unwrap_or(true);
-					let spec = DockerRunSpec {
-						image: image.clone(),
-						cmd,
-						argv,
-						volumes,
-						env,
-						workdir,
-						remove,
-					};
-					let out = docker_run(&spec).map_err(mlua::Error::external)?;
-					let code = out.status.code().unwrap_or(1);
-					let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-					let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-					if code != 0 {
-						return Err(mlua::Error::external(anyhow::anyhow!(
+			lua.create_function(move |_, args: Table| -> LuaResult<(i32, String, String)> {
+				let image: String = named(&args, "docker.run", "image")?;
+				let cmd: Option<String> = args.get("cmd").ok();
+				let argv: Option<Vec<String>> = args.get("args").ok();
+				let volumes: Option<Vec<String>> = args.get("volumes").ok();
+				let env: Option<Vec<String>> = args.get("env").ok();
+				let workdir: Option<String> = args.get("workdir").ok();
+				let remove: bool = args.get("remove").unwrap_or(true);
+				let spec = DockerRunSpec {
+					image: image.clone(),
+					cmd,
+					argv,
+					volumes,
+					env,
+					workdir,
+					remove,
+				};
+				let out = docker_run(&spec).map_err(LuaError::external)?;
+				let code = out.status.code().unwrap_or(1);
+				let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+				let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+				if code != 0 {
+					return Err(LuaError::external(anyhow!(
 							"docker run {image} failed ({code}):\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
 						)));
-					}
-					Ok((code, stdout, stderr))
-				},
-			)?,
+				}
+				Ok((code, stdout, stderr))
+			})?,
 		)?;
 		let docker_paths = paths.clone();
 		docker.set(
 			"pull",
-			lua.create_function(move |_, args: Table| -> mlua::Result<()> {
+			lua.create_function(move |_, args: Table| -> LuaResult<()> {
 				let image: String = named(&args, "docker.pull", "image")?;
 				let out = run_tool(&["docker", "pull", &image], None, &docker_paths)
-					.map_err(mlua::Error::external)?;
+					.map_err(LuaError::external)?;
 				if !out.status.success() {
-					return Err(mlua::Error::external(anyhow::anyhow!(
+					return Err(LuaError::external(anyhow!(
 						"docker pull {image} failed:\n{}",
 						String::from_utf8_lossy(&out.stderr)
 					)));
@@ -267,14 +272,14 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 		let compose_paths = paths.clone();
 		compose.set(
 			"up",
-			lua.create_function(move |_, args: Table| -> mlua::Result<()> {
+			lua.create_function(move |_, args: Table| -> LuaResult<()> {
 				let file: String = named(&args, "compose.up", "file")?;
 				let project: Option<String> = args.get("project").ok();
 				let build: bool = args.get("build").unwrap_or(true);
 				let out = compose_cmd(&file, &project, "up", &["-d"], build, &compose_paths)
-					.map_err(mlua::Error::external)?;
+					.map_err(LuaError::external)?;
 				if !out.status.success() {
-					return Err(mlua::Error::external(anyhow::anyhow!(
+					return Err(LuaError::external(anyhow!(
 						"docker compose up failed:\n{}",
 						String::from_utf8_lossy(&out.stderr)
 					)));
@@ -285,13 +290,13 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 		let compose_paths = paths.clone();
 		compose.set(
 			"down",
-			lua.create_function(move |_, args: Table| -> mlua::Result<()> {
+			lua.create_function(move |_, args: Table| -> LuaResult<()> {
 				let file: String = named(&args, "compose.down", "file")?;
 				let project: Option<String> = args.get("project").ok();
 				let out = compose_cmd(&file, &project, "down", &[], false, &compose_paths)
-					.map_err(mlua::Error::external)?;
+					.map_err(LuaError::external)?;
 				if !out.status.success() {
-					return Err(mlua::Error::external(anyhow::anyhow!(
+					return Err(LuaError::external(anyhow!(
 						"docker compose down failed:\n{}",
 						String::from_utf8_lossy(&out.stderr)
 					)));
@@ -305,10 +310,10 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 	// ---- verify (sha256) ---------------------------------------------------
 	minit.set(
 		"verify",
-		lua.create_function(|_, args: Table| -> mlua::Result<bool> {
+		lua.create_function(|_, args: Table| -> LuaResult<bool> {
 			let path: String = named(&args, "verify", "path")?;
 			let sha256: String = named(&args, "verify", "sha256")?;
-			Ok(sha256_file(&path).map_err(mlua::Error::external)? == sha256.trim().to_lowercase())
+			Ok(sha256_file(&path).map_err(LuaError::external)? == sha256.trim().to_lowercase())
 		})?,
 	)?;
 
@@ -318,25 +323,25 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 		let machine_paths = paths.clone();
 		machine.set(
 			"set",
-			lua.create_function(move |_, args: Table| -> mlua::Result<()> {
+			lua.create_function(move |_, args: Table| -> LuaResult<()> {
 				let key: String = named(&args, "machine.set", "key")?;
-				let value: mlua::Value = named(&args, "machine.set", "value")?;
+				let value: LuaValue = named(&args, "machine.set", "value")?;
 				let json = json_from_lua(&value)?;
-				let mut store = machine_store(&machine_paths).map_err(mlua::Error::external)?;
+				let mut store = machine_store(&machine_paths).map_err(LuaError::external)?;
 				store.insert(key, json);
-				write_machine_store(&machine_paths, &store).map_err(mlua::Error::external)
+				write_machine_store(&machine_paths, &store).map_err(LuaError::external)
 			})?,
 		)?;
 		let machine_paths = paths.clone();
 		let lua_handle = lua.clone();
 		machine.set(
 			"get",
-			lua.create_function(move |_, args: Table| -> mlua::Result<mlua::Value> {
+			lua.create_function(move |_, args: Table| -> LuaResult<LuaValue> {
 				let key: String = named(&args, "machine.get", "key")?;
-				let store = machine_store(&machine_paths).map_err(mlua::Error::external)?;
+				let store = machine_store(&machine_paths).map_err(LuaError::external)?;
 				match store.get(&key) {
 					Some(json) => Ok(json_to_lua(&lua_handle, json)?),
-					None => Ok(mlua::Value::Nil),
+					None => Ok(LuaValue::Nil),
 				}
 			})?,
 		)?;
@@ -348,11 +353,11 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 		let dl_paths = paths.clone();
 		minit.set(
 			"download",
-			lua.create_function(move |_, args: Table| -> mlua::Result<()> {
+			lua.create_function(move |_, args: Table| -> LuaResult<()> {
 				let url: String = named(&args, "download", "url")?;
 				let dest: String = named(&args, "download", "dest")?;
 				let sha256: String = named(&args, "download", "sha256")?;
-				download_to(&url, &dest, &sha256, &dl_paths).map_err(mlua::Error::external)
+				download_to(&url, &dest, &sha256, &dl_paths).map_err(LuaError::external)
 			})?,
 		)?;
 	}
@@ -362,11 +367,11 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 		let git_paths = paths.clone();
 		minit.set(
 			"git",
-			lua.create_function(move |_, args: Table| -> mlua::Result<()> {
+			lua.create_function(move |_, args: Table| -> LuaResult<()> {
 				let url: String = named(&args, "git", "url")?;
 				let dest: String = named(&args, "git", "dest")?;
 				let git_ref: Option<String> = args.get("ref").ok();
-				git_sync(&url, &dest, git_ref.as_deref(), &git_paths).map_err(mlua::Error::external)
+				git_sync(&url, &dest, git_ref.as_deref(), &git_paths).map_err(LuaError::external)
 			})?,
 		)?;
 	}
@@ -386,24 +391,18 @@ pub fn register(b: &mut Builder, paths: &crate::Paths) -> Result<()> {
 
 /// Reads a required named field off a single-table Lua argument, failing with
 /// a self-describing message like `minit.verify: missing field `sha256``.
-fn named<T: mlua::FromLua>(args: &Table, func: &str, field: &str) -> mlua::Result<T> {
-	args.get(field).map_err(|e| {
-		mlua::Error::RuntimeError(format!("minit.{func}: missing field `{field}` ({e})"))
-	})
+fn named<T: FromLua>(args: &Table, func: &str, field: &str) -> LuaResult<T> {
+	args.get(field)
+		.map_err(|e| LuaError::RuntimeError(format!("minit.{func}: missing field `{field}` ({e})")))
 }
 
 /// Like `named`, but for optional fields with a default value.
-fn named_or<T: mlua::FromLua>(
-	args: &Table,
-	_func: &str,
-	field: &str,
-	default: T,
-) -> mlua::Result<T> {
+fn named_or<T: FromLua>(args: &Table, _func: &str, field: &str, default: T) -> LuaResult<T> {
 	Ok(args.get(field).unwrap_or(default))
 }
 
 pub fn sha256_file(path: &str) -> Result<String> {
-	let bytes = std::fs::read(path).with_context(|| format!("reading {path}"))?;
+	let bytes = fs::read(path).with_context(|| format!("reading {path}"))?;
 	let mut h = Sha256::new();
 	h.update(&bytes);
 	Ok(hex::encode(h.finalize()))
@@ -411,91 +410,85 @@ pub fn sha256_file(path: &str) -> Result<String> {
 
 // ---- machine settings --------------------------------------------------------
 
-fn machine_store_path(paths: &crate::Paths) -> std::path::PathBuf {
+fn machine_store_path(paths: &Paths) -> PathBuf {
 	paths.store.join("machine.json")
 }
 
 /// Reads the machine settings store (empty map when missing).
-fn machine_store(
-	paths: &crate::Paths,
-) -> Result<std::collections::BTreeMap<String, serde_json::Value>> {
+fn machine_store(paths: &Paths) -> Result<BTreeMap<String, JsonValue>> {
 	let path = machine_store_path(paths);
 	if !path.exists() {
-		return Ok(std::collections::BTreeMap::new());
+		return Ok(BTreeMap::new());
 	}
-	let text =
-		std::fs::read_to_string(&path).with_context(|| "reading machine settings".to_string())?;
-	serde_json::from_str(&text).with_context(|| "parsing machine settings".to_string())
+	let text = fs::read_to_string(&path).with_context(|| "reading machine settings".to_string())?;
+	from_str(&text).with_context(|| "parsing machine settings".to_string())
 }
 
-fn write_machine_store(
-	paths: &crate::Paths,
-	store: &std::collections::BTreeMap<String, serde_json::Value>,
-) -> Result<()> {
+fn write_machine_store(paths: &Paths, store: &BTreeMap<String, JsonValue>) -> Result<()> {
 	let path = machine_store_path(paths);
-	std::fs::create_dir_all(path.parent().context("store parent")?)?;
-	std::fs::write(&path, serde_json::to_string_pretty(store)?)
+	fs::create_dir_all(path.parent().context("store parent")?)?;
+	fs::write(&path, to_string_pretty(store)?)
 		.with_context(|| "writing machine settings".to_string())?;
 	Ok(())
 }
 
-fn json_from_lua(value: &mlua::Value) -> mlua::Result<serde_json::Value> {
+fn json_from_lua(value: &LuaValue) -> LuaResult<JsonValue> {
 	Ok(match value {
-		mlua::Value::Nil => serde_json::Value::Null,
-		mlua::Value::Boolean(b) => serde_json::Value::Bool(*b),
-		mlua::Value::Integer(i) => serde_json::Value::from(*i),
-		mlua::Value::Number(n) => serde_json::Value::from(*n),
-		mlua::Value::String(s) => serde_json::Value::String(s.to_str()?.to_owned()),
-		mlua::Value::Table(t) => {
-			let mut map = serde_json::Map::new();
-			for pair in t.clone().pairs::<mlua::Value, mlua::Value>() {
+		LuaValue::Nil => JsonValue::Null,
+		LuaValue::Boolean(b) => JsonValue::Bool(*b),
+		LuaValue::Integer(i) => JsonValue::from(*i),
+		LuaValue::Number(n) => JsonValue::from(*n),
+		LuaValue::String(s) => JsonValue::String(s.to_str()?.to_owned()),
+		LuaValue::Table(t) => {
+			let mut map = JsonMap::new();
+			for pair in t.clone().pairs::<LuaValue, LuaValue>() {
 				let (k, v) = pair?;
 				let key = match k {
-					mlua::Value::String(s) => s.to_str()?.to_owned(),
-					mlua::Value::Integer(i) => i.to_string(),
+					LuaValue::String(s) => s.to_str()?.to_owned(),
+					LuaValue::Integer(i) => i.to_string(),
 					other => {
-						return Err(mlua::Error::RuntimeError(format!(
+						return Err(LuaError::RuntimeError(format!(
 							"unsupported setting key {other:?}"
 						)))
 					}
 				};
 				map.insert(key, json_from_lua(&v)?);
 			}
-			serde_json::Value::Object(map)
+			JsonValue::Object(map)
 		}
 		other => {
-			return Err(mlua::Error::RuntimeError(format!(
+			return Err(LuaError::RuntimeError(format!(
 				"unsupported setting value {other:?}"
 			)))
 		}
 	})
 }
 
-fn json_to_lua(lua: &Lua, json: &serde_json::Value) -> mlua::Result<mlua::Value> {
+fn json_to_lua(lua: &Lua, json: &JsonValue) -> LuaResult<LuaValue> {
 	Ok(match json {
-		serde_json::Value::Null => mlua::Value::Nil,
-		serde_json::Value::Bool(b) => mlua::Value::Boolean(*b),
-		serde_json::Value::Number(n) => {
+		JsonValue::Null => LuaValue::Nil,
+		JsonValue::Bool(b) => LuaValue::Boolean(*b),
+		JsonValue::Number(n) => {
 			if let Some(i) = n.as_i64() {
-				mlua::Value::Integer(i)
+				LuaValue::Integer(i)
 			} else {
-				mlua::Value::Number(n.as_f64().unwrap_or(0.0))
+				LuaValue::Number(n.as_f64().unwrap_or(0.0))
 			}
 		}
-		serde_json::Value::String(s) => mlua::Value::String(lua.create_string(s)?),
-		serde_json::Value::Object(map) => {
+		JsonValue::String(s) => LuaValue::String(lua.create_string(s)?),
+		JsonValue::Object(map) => {
 			let t = lua.create_table()?;
 			for (k, v) in map {
 				t.set(k.as_str(), json_to_lua(lua, v)?)?;
 			}
-			mlua::Value::Table(t)
+			LuaValue::Table(t)
 		}
-		serde_json::Value::Array(items) => {
+		JsonValue::Array(items) => {
 			let t = lua.create_table()?;
 			for (i, v) in items.iter().enumerate() {
 				t.set(i + 1, json_to_lua(lua, v)?)?;
 			}
-			mlua::Value::Table(t)
+			LuaValue::Table(t)
 		}
 	})
 }
@@ -504,26 +497,26 @@ fn json_to_lua(lua: &Lua, json: &serde_json::Value) -> mlua::Result<mlua::Value>
 
 /// Streams `url` into the cache tmp dir, sha256-verifies the bytes, and only
 /// then moves the file to `dest`. The verified file is what lands on disk.
-fn download_to(url: &str, dest: &str, expect: &str, paths: &crate::Paths) -> Result<()> {
+fn download_to(url: &str, dest: &str, expect: &str, paths: &Paths) -> Result<()> {
 	let resp = ureq::get(url).call().context(format!("GET {url}"))?;
 	let mut reader = resp.into_reader();
 	let mut tmp = paths.cache.clone();
-	std::fs::create_dir_all(&tmp)?;
-	tmp.push(format!("download-{}", std::process::id()));
+	fs::create_dir_all(&tmp)?;
+	tmp.push(format!("download-{}", process::id()));
 	{
-		let mut out = std::fs::File::create(&tmp).context("creating download temp")?;
-		std::io::copy(&mut reader, &mut out).context("streaming download")?;
+		let mut out = fs::File::create(&tmp).context("creating download temp")?;
+		io::copy(&mut reader, &mut out).context("streaming download")?;
 	}
 	// Verify the file that was WRITTEN, not the stream (full-file hash).
 	let got = sha256_file(tmp.to_str().context("tmp path")?)?;
-	anyhow::ensure!(
+	ensure!(
 		got == expect.trim().to_lowercase(),
 		"sha256 mismatch for {url}: want {expect}, got {got}"
 	);
 	if let Some(parent) = Path::new(dest).parent() {
-		std::fs::create_dir_all(parent)?;
+		fs::create_dir_all(parent)?;
 	}
-	std::fs::rename(&tmp, dest).with_context(|| format!("moving into {dest}"))?;
+	fs::rename(&tmp, dest).with_context(|| format!("moving into {dest}"))?;
 	Ok(())
 }
 
@@ -531,11 +524,7 @@ fn download_to(url: &str, dest: &str, expect: &str, paths: &crate::Paths) -> Res
 
 /// Shared runner for external tools (git, docker, docker compose).
 /// Captures output; the caller decides what stderr text to report.
-fn run_tool(
-	args: &[&str],
-	cwd: Option<&Path>,
-	_paths: &crate::Paths,
-) -> Result<std::process::Output> {
+fn run_tool(args: &[&str], cwd: Option<&Path>, _paths: &Paths) -> Result<process::Output> {
 	let mut cmd = Command::new(args.first().context("empty command")?);
 	if let Some(d) = cwd {
 		cmd.current_dir(d);
@@ -558,7 +547,7 @@ struct DockerRunSpec {
 	remove: bool,
 }
 
-fn docker_run(spec: &DockerRunSpec) -> Result<std::process::Output> {
+fn docker_run(spec: &DockerRunSpec) -> Result<process::Output> {
 	// Build `docker run [flags] image [sh -c CMD] [ARG...]` with a full
 	// Vec<String> so every flag is explicit, then execute without argv[0].
 	let mut args: Vec<String> = vec!["run".into()];
@@ -601,8 +590,8 @@ fn compose_cmd(
 	sub: &str,
 	extra: &[&str],
 	build: bool,
-	paths: &crate::Paths,
-) -> Result<std::process::Output> {
+	paths: &Paths,
+) -> Result<process::Output> {
 	let mut args: Vec<&str> = vec!["compose", "-f", file];
 	if let Some(p) = project {
 		args.extend(["-p", p]);
@@ -617,8 +606,8 @@ fn compose_cmd(
 
 /// Shallow-clones `url` into `dest`, or updates an existing checkout:
 /// `git fetch` + hard reset to the requested ref (default: origin's HEAD).
-fn git_sync(url: &str, dest: &str, git_ref: Option<&str>, paths: &crate::Paths) -> Result<()> {
-	let run = |args: &[&str], cwd: Option<&Path>| -> Result<std::process::Output> {
+fn git_sync(url: &str, dest: &str, git_ref: Option<&str>, paths: &Paths) -> Result<()> {
+	let run = |args: &[&str], cwd: Option<&Path>| -> Result<process::Output> {
 		let mut cmd = Command::new("git");
 		cmd.arg("-c").arg("advice.detachedHead=false");
 		if let Some(d) = cwd {
@@ -629,7 +618,7 @@ fn git_sync(url: &str, dest: &str, git_ref: Option<&str>, paths: &crate::Paths) 
 			.env("GIT_TERMINAL_PROMPT", "0")
 			.output()
 			.context("running git (is it installed?)")?;
-		anyhow::ensure!(
+		ensure!(
 			out.status.success(),
 			"git {} failed:\n{}",
 			args.first().unwrap_or(&""),
@@ -646,7 +635,7 @@ fn git_sync(url: &str, dest: &str, git_ref: Option<&str>, paths: &crate::Paths) 
 		}
 		run(&["checkout", "--force", "FETCH_HEAD"], Some(d))?;
 	} else {
-		std::fs::create_dir_all(d.parent().context("git clone destination parent")?)?;
+		fs::create_dir_all(d.parent().context("git clone destination parent")?)?;
 		let mut args = vec!["clone", "--depth", "1"];
 		if let Some(r) = git_ref {
 			args.extend(["--branch", r]);
@@ -662,10 +651,12 @@ fn git_sync(url: &str, dest: &str, git_ref: Option<&str>, paths: &crate::Paths) 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use serde_json::json;
+	use std::env;
 
-	fn test_paths() -> crate::Paths {
-		let base = std::env::temp_dir().join(format!("minit-api-{}", std::process::id()));
-		crate::Paths {
+	fn test_paths() -> Paths {
+		let base = env::temp_dir().join(format!("minit-api-{}", process::id()));
+		Paths {
 			cache: base.clone(),
 			store: base.join("store"),
 			links: base.join("bin"),
@@ -678,18 +669,18 @@ mod tests {
 		let paths = test_paths();
 		let key = "brightness";
 		let mut store = machine_store(&paths).unwrap();
-		store.insert(key.into(), serde_json::json!({"level": 70, "mode": "auto"}));
+		store.insert(key.into(), json!({"level": 70, "mode": "auto"}));
 		write_machine_store(&paths, &store).unwrap();
 		let loaded = machine_store(&paths).unwrap();
 		assert_eq!(loaded[key]["level"], 70);
 		assert_eq!(loaded[key]["mode"], "auto");
-		let _ = std::fs::remove_dir_all(&paths.cache);
+		let _ = fs::remove_dir_all(&paths.cache);
 	}
 
 	#[test]
 	fn json_lua_conversion() {
 		let lua = Lua::new();
-		let json = serde_json::json!({"name": "gpu", "n": 2, "on": true});
+		let json = json!({"name": "gpu", "n": 2, "on": true});
 		let value = json_to_lua(&lua, &json).unwrap();
 		let back = json_from_lua(&value).unwrap();
 		assert_eq!(back, json);
