@@ -48,7 +48,7 @@ minit.build{
 
 | command | what it does |
 |---|---|
-| `minit build [config.lua]` | build everything the config asks for |
+| `minit build [--allow-shell] [config.lua]` | build everything the config asks for (`--allow-shell` enables `minit.shell.run`) |
 | `minit list` | list linked binaries |
 | `minit run --host user@host [--config f.lua]` | copy the config over SSH and build remotely |
 

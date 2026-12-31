@@ -133,7 +133,7 @@ fn e2e_inside_container() {
 			"bash",
 			"-c",
 			"export HOME=/home/e2e && mkdir -p $HOME && \
-			 /work/target/release/minit build /work/examples/e2e-container.lua && \
+			 /work/target/release/minit build --allow-shell /work/examples/e2e-container.lua && \
 			 test -x $HOME/.local/bin/hello && \
 			 $HOME/.local/bin/hello && \
 			 grep -q '\"e2e\"' $HOME/.local/share/minit/machine.json",
